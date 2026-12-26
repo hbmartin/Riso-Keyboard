@@ -1,7 +1,8 @@
 package com.whispercppdemo.recorder
 
-import kotlinx.coroutines.channels.ReceiveChannel
+import android.util.Log
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
@@ -15,7 +16,8 @@ private const val SILENCE_POWER = 128 * 128
 
 internal suspend fun Recorder.transcribeLive(
     decode: suspend (FloatArray, (String) -> Unit) -> String,
-    onTranscript: (String) -> Unit
+    onTranscript: (String) -> Unit,
+    previewWhileRecording: Boolean = true
 ): String = coroutineScope {
     // Buffer up to 30 seconds while inference runs on Whisper's worker.
     val frames = Channel<ShortArray>(capacity = 300)
@@ -28,41 +30,65 @@ internal suspend fun Recorder.transcribeLive(
             frames.close()
         }
     }
-    transcribeLiveFrames(frames, decode, onTranscript)
+    transcribeLiveFrames(frames, decode, onTranscript, shouldPreview = { previewWhileRecording && !isStopping }, captureId = id)
 }
 
 internal suspend fun transcribeLiveFrames(
     frames: ReceiveChannel<ShortArray>,
     decode: suspend (FloatArray, (String) -> Unit) -> String,
-    onTranscript: (String) -> Unit
+    onTranscript: (String) -> Unit,
+    shouldPreview: () -> Boolean = { true },
+    captureId: Int? = null
 ): String {
     val audio = AudioWindow()
     val confirmed = StringBuilder()
     var lastPreviewAt = 0
+    var pass = 0
 
-    suspend fun updateTranscript(finishing: Boolean) {
+    suspend fun decodeWindow(samples: FloatArray, kind: String): String {
+        val currentPass = ++pass
+        val startedAt = System.nanoTime()
+        if (captureId != null) {
+            Log.d(AUDIO_LOG_TAG, "capture=$captureId decode=$currentPass start kind=$kind samples=${samples.size}")
+        }
+        val text = decode(samples) { onTranscript(confirmed.toString() + it) }.trim()
+        if (captureId != null) {
+            val elapsed = (System.nanoTime() - startedAt) / 1_000_000
+            Log.d(AUDIO_LOG_TAG, "capture=$captureId decode=$currentPass done elapsed_ms=$elapsed chars=${text.length}")
+        }
+        return text
+    }
+
+    suspend fun updateTranscript(finishing: Boolean, allowPreview: Boolean) {
         audio.trimLeadingSilence()
         val boundary = audio.commitBoundary(finishing)
         if (boundary > 0) {
-            val text = decode(audio.samples(boundary)) { onTranscript(confirmed.toString() + it) }.trim()
+            val text = decodeWindow(audio.samples(boundary), if (finishing) "final" else "segment")
             if (text.isNotEmpty()) confirmed.appendLine(text)
             audio.discard(boundary)
             lastPreviewAt = 0
             onTranscript(confirmed.toString())
-        } else if (audio.sampleCount >= FIRST_PREVIEW_SAMPLES &&
+        } else if (allowPreview && audio.sampleCount >= FIRST_PREVIEW_SAMPLES &&
             (lastPreviewAt == 0 || audio.sampleCount - lastPreviewAt >= PREVIEW_STEP_SAMPLES)
         ) {
-            val text = decode(audio.samples()) { onTranscript(confirmed.toString() + it) }.trim()
+            val text = decodeWindow(audio.samples(), "preview")
             lastPreviewAt = audio.sampleCount
             onTranscript(confirmed.toString() + text)
         }
     }
 
-    for (frame in frames) {
-        audio.add(frame)
-        updateTranscript(finishing = false)
+    var next = frames.receiveCatching()
+    while (next.isSuccess) {
+        audio.add(next.getOrThrow())
+        next = frames.tryReceive()
+        // Keep every boundary, but skip previews while newer frames are already buffered.
+        val caughtUp = next.isFailure && !next.isClosed
+        updateTranscript(finishing = false, allowPreview = caughtUp && shouldPreview())
+        if (caughtUp) next = frames.receiveCatching()
     }
-    updateTranscript(finishing = true)
+    next.exceptionOrNull()?.let { throw it }
+    updateTranscript(finishing = true, allowPreview = false)
+    if (captureId != null) Log.d(AUDIO_LOG_TAG, "capture=$captureId stream_finished decodes=$pass chars=${confirmed.length}")
     return confirmed.toString().trimEnd()
 }
 

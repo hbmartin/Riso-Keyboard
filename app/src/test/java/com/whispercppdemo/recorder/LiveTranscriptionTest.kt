@@ -1,5 +1,6 @@
 package com.whispercppdemo.recorder
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
@@ -42,6 +43,38 @@ class LiveTranscriptionTest {
             frames.close()
             assertEquals("first phrase\nfinal phrase", transcript.await())
             assertEquals(listOf(32_000, 40_000, 17_600), decodedLengths)
+        }
+    }
+
+    @Test
+    fun bufferedSpeechGoesStraightToFinalDecodeAfterStop() = runBlocking {
+        withTimeout(3_000) {
+            val frames = Channel<ShortArray>(Channel.UNLIMITED)
+            val previewStarted = CompletableDeferred<Unit>()
+            val finishPreview = CompletableDeferred<Unit>()
+            val decodedLengths = mutableListOf<Int>()
+            val transcript = async {
+                transcribeLiveFrames(frames, { audio, _ ->
+                    decodedLengths.add(audio.size)
+                    if (decodedLengths.size == 1) {
+                        previewStarted.complete(Unit)
+                        finishPreview.await()
+                        "preview"
+                    } else {
+                        "complete phrase"
+                    }
+                }, {})
+            }
+
+            val speech = ShortArray(FRAME_SAMPLES) { 1024 }
+            repeat(20) { frames.send(speech) }
+            previewStarted.await()
+            repeat(45) { frames.send(speech) }
+            frames.close()
+            finishPreview.complete(Unit)
+
+            assertEquals("complete phrase", transcript.await())
+            assertEquals(listOf(32_000, 104_000), decodedLengths)
         }
     }
 
