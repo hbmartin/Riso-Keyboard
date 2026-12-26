@@ -17,9 +17,15 @@ import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
 import com.whispercppdemo.R
+import com.whispercppdemo.dictation.FloatingMicState
 
 @Composable
-fun MainScreen(viewModel: MainScreenViewModel, onSetUpFloatingMic: () -> Unit) {
+internal fun MainScreen(
+    viewModel: MainScreenViewModel,
+    floatingMicState: FloatingMicState,
+    onFloatingMicChanged: (Boolean) -> Unit,
+    onSetUpFloatingMic: () -> Unit
+) {
     MainScreen(
         canTranscribe = viewModel.canTranscribe,
         isRecording = viewModel.isRecording,
@@ -30,6 +36,8 @@ fun MainScreen(viewModel: MainScreenViewModel, onSetUpFloatingMic: () -> Unit) {
         onStreamTokensChanged = viewModel::setTokenStreamingEnabled,
         onBenchmarkTapped = viewModel::benchmark,
         onTranscribeSampleTapped = viewModel::transcribeSample,
+        floatingMicState = floatingMicState,
+        onFloatingMicChanged = onFloatingMicChanged,
         onSetUpFloatingMic = onSetUpFloatingMic,
         onRecordTapped = viewModel::toggleRecord
     )
@@ -47,6 +55,8 @@ private fun MainScreen(
     onStreamTokensChanged: (Boolean) -> Unit,
     onBenchmarkTapped: () -> Unit,
     onTranscribeSampleTapped: () -> Unit,
+    floatingMicState: FloatingMicState,
+    onFloatingMicChanged: (Boolean) -> Unit,
     onSetUpFloatingMic: () -> Unit,
     onRecordTapped: () -> Unit
 ) {
@@ -85,8 +95,20 @@ private fun MainScreen(
                     onCheckedChange = onStreamTokensChanged
                 )
                 if (booleanResource(R.bool.push_to_talk_supported)) {
-                    TextButton(onClick = onSetUpFloatingMic) {
-                        Text(stringResource(R.string.push_to_talk_setup))
+                    TranscriptionSwitch(
+                        label = stringResource(R.string.push_to_talk_option),
+                        checked = floatingMicState != FloatingMicState.OFF,
+                        enabled = !isRecording,
+                        onCheckedChange = onFloatingMicChanged
+                    )
+                    when (floatingMicState) {
+                        FloatingMicState.NEEDS_MICROPHONE -> TextButton(onClick = onSetUpFloatingMic) {
+                            Text(stringResource(R.string.push_to_talk_grant_microphone))
+                        }
+                        FloatingMicState.NEEDS_ACCESSIBILITY -> TextButton(onClick = onSetUpFloatingMic) {
+                            Text(stringResource(R.string.push_to_talk_open_accessibility))
+                        }
+                        else -> Unit
                     }
                 }
             }

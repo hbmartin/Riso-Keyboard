@@ -1,13 +1,13 @@
 package com.whispercppdemo.dictation
 
-import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
-import android.content.pm.PackageManager
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.view.Gravity
@@ -21,6 +21,7 @@ import androidx.annotation.RequiresApi
 import com.whispercpp.whisper.WhisperContext
 import com.whispercppdemo.R
 import com.whispercppdemo.WhisperModel
+import com.whispercppdemo.dictation.FloatingMicSettings.LOG_TAG
 import com.whispercppdemo.recorder.Recorder
 import com.whispercppdemo.recorder.transcribeLive
 import kotlinx.coroutines.CancellationException
@@ -36,6 +37,16 @@ import kotlin.math.roundToInt
 class PushToTalkService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val windows by lazy { getSystemService(WindowManager::class.java) }
+    private val preferences by lazy { FloatingMicSettings.preferences(this) }
+    private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == FloatingMicSettings.ENABLED) {
+            Log.d(LOG_TAG, "service requested=$requested")
+            if (!requested) cancelDictation("disabled_in_app")
+            updateOverlay(inputMethod?.currentInputEditorInfo)
+        }
+    }
+    private val requested: Boolean
+        get() = FloatingMicSettings.requested(this, accessibilityEnabled = true)
 
     private var mic: Button? = null
     private var model: WhisperContext? = null
@@ -43,20 +54,27 @@ class PushToTalkService : AccessibilityService() {
     private var recorder: Recorder? = null
     private var dictation: Job? = null
     private var pressedPointer = -1
+    private var releaseAt: Long? = null
+    private var lastCommitId: Int? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        preferences.registerOnSharedPreferenceChangeListener(preferenceListener)
+        Log.d(LOG_TAG, "service connected requested=$requested microphone=${FloatingMicSettings.hasMicrophone(this)}")
+        updateOverlay(inputMethod?.currentInputEditorInfo)
+    }
 
     override fun onCreateInputMethod(): InputMethod = object : InputMethod(this) {
         override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
-            cancelDictation()
-            if (attribute.allowsDictation()) {
-                showMic()
-                prepareModel()
-            } else {
-                hideMic()
-            }
+            lastCommitId = null
+            cancelDictation("editor_started")
+            Log.d(LOG_TAG, "editor started eligible=${attribute.allowsDictation()} restarting=$restarting")
+            updateOverlay(attribute)
         }
 
         override fun onFinishInput() {
-            cancelDictation()
+            lastCommitId = null
+            cancelDictation("editor_finished")
             hideMic()
         }
 
@@ -69,7 +87,9 @@ class PushToTalkService : AccessibilityService() {
             candidatesEnd: Int
         ) {
             if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
-                cancelDictation()
+                lastCommitId?.let { Log.d(LOG_TAG, "capture=$it editor_selection_updated") }
+                lastCommitId = null
+                cancelDictation("selection_changed")
             }
         }
     }
@@ -77,22 +97,35 @@ class PushToTalkService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
     override fun onInterrupt() {
-        cancelDictation()
+        cancelDictation("service_interrupted")
     }
 
     override fun onDestroy() {
-        cancelDictation()
+        preferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
+        cancelDictation("service_destroyed")
         hideMic()
         scope.cancel()
+        Log.d(LOG_TAG, "service destroyed")
         super.onDestroy()
+    }
+
+    private fun updateOverlay(editor: EditorInfo?) {
+        if (requested && editor?.allowsDictation() == true && FloatingMicSettings.hasMicrophone(this)) {
+            showMic()
+            prepareModel()
+        } else {
+            hideMic()
+        }
     }
 
     private fun prepareModel() {
         if (model != null || modelLoad?.isActive == true) return
         modelLoad = scope.launch {
+            val startedAt = SystemClock.elapsedRealtime()
             updateMic()
             try {
                 model = WhisperModel.load(assets).context
+                Log.d(LOG_TAG, "model ready elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -122,12 +155,16 @@ class PushToTalkService : AccessibilityService() {
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                         if (event.getPointerId(event.actionIndex) == pressedPointer) {
                             pressedPointer = -1
-                            recorder?.stop()
+                            releaseAt = SystemClock.elapsedRealtime()
+                            recorder?.let {
+                                Log.d(LOG_TAG, "capture=${it.id} released")
+                                it.stop()
+                            }
                             updateMic()
                             view.performClick()
                         }
                     }
-                    MotionEvent.ACTION_CANCEL -> cancelDictation()
+                    MotionEvent.ACTION_CANCEL -> cancelDictation("gesture_cancelled")
                 }
                 true
             }
@@ -141,51 +178,70 @@ class PushToTalkService : AccessibilityService() {
         ).apply {
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
             x = dp(12)
+            title = "Whisper floating mic"
         }
         windows.addView(button, layout)
         mic = button
         updateMic()
+        Log.d(LOG_TAG, "overlay shown")
     }
 
     private fun hideMic() {
-        mic?.let(windows::removeViewImmediate)
+        mic?.let {
+            windows.removeViewImmediate(it)
+            Log.d(LOG_TAG, "overlay hidden")
+        }
         mic = null
     }
 
     private fun beginDictation(): Boolean {
-        if (recorder != null) return false
-        val editor = inputMethod ?: return false
-        if (!editor.currentInputStarted || editor.currentInputEditorInfo?.allowsDictation() != true) return false
-        val connection = editor.currentInputConnection ?: return false
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (!requested) return rejectPress("disabled_in_app")
+        if (recorder != null) return rejectPress("capture_busy")
+        val editor = inputMethod ?: return rejectPress("input_method_unavailable")
+        if (!editor.currentInputStarted || editor.currentInputEditorInfo?.allowsDictation() != true) {
+            return rejectPress("editor_unavailable")
+        }
+        val connection = editor.currentInputConnection ?: return rejectPress("input_connection_unavailable")
+        if (!FloatingMicSettings.hasMicrophone(this)) {
             Toast.makeText(this, R.string.push_to_talk_permission, Toast.LENGTH_SHORT).show()
-            return false
+            return rejectPress("microphone_permission_missing")
         }
         val context = model ?: run {
             prepareModel()
-            return false
+            return rejectPress("model_loading")
         }
         val recording = Recorder()
         recorder = recording
+        releaseAt = null
+        Log.d(LOG_TAG, "capture=${recording.id} pressed")
         dictation = scope.launch {
             try {
                 val text = recording.transcribeLive(
                     decode = { audio, _ -> context.transcribeData(audio, printTimestamp = false, live = true) },
-                    onTranscript = {}
+                    onTranscript = {},
+                    previewWhileRecording = false
                 ).lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ")
-                if (text.isNotEmpty() && editor.currentInputStarted &&
+                val released = releaseAt
+                if (released != null && text.isNotEmpty() && requested && editor.currentInputStarted &&
                     editor.currentInputEditorInfo?.allowsDictation() == true
                 ) {
+                    lastCommitId = recording.id
                     connection.commitText(text, 1, null)
+                    val elapsed = SystemClock.elapsedRealtime() - released
+                    Log.d(LOG_TAG, "capture=${recording.id} insert_requested chars=${text.length} release_to_insert_ms=$elapsed")
+                } else {
+                    Log.d(LOG_TAG, "capture=${recording.id} insert_skipped released=${released != null} has_text=${text.isNotEmpty()}")
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                Log.w(LOG_TAG, "capture=${recording.id} failed")
                 showFailure(failure)
             } finally {
                 if (recorder === recording) {
                     recorder = null
                     pressedPointer = -1
+                    releaseAt = null
                     updateMic()
                 }
             }
@@ -193,9 +249,18 @@ class PushToTalkService : AccessibilityService() {
         return true
     }
 
-    private fun cancelDictation() {
+    private fun rejectPress(reason: String): Boolean {
+        Log.d(LOG_TAG, "press ignored reason=$reason")
+        return false
+    }
+
+    private fun cancelDictation(reason: String) {
         pressedPointer = -1
-        recorder?.stop()
+        releaseAt = null
+        recorder?.let {
+            Log.d(LOG_TAG, "capture=${it.id} cancelled reason=$reason")
+            it.stop()
+        }
         dictation?.cancel()
         updateMic()
     }
@@ -220,7 +285,7 @@ class PushToTalkService : AccessibilityService() {
     }
 
     private fun showFailure(failure: Exception) {
-        Log.w("WhisperPushToTalk", "Dictation failed", failure)
+        Log.w(LOG_TAG, "Dictation failed", failure)
         Toast.makeText(this, failure.localizedMessage ?: getString(R.string.push_to_talk_error), Toast.LENGTH_SHORT).show()
     }
 
