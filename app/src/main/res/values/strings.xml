@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">WhisperCppDemo</string>
+    <string name="stream_tokens">Stream tokens</string>
+    <string name="live_transcription">Live transcription</string>
+    <string name="push_to_talk_service">Whisper push to talk</string>
+    <string name="push_to_talk_description">Shows a floating mic beside editable text. Hold it to record and release it to insert the transcript at the cursor. Whisper processes speech on this device.</string>
+    <string name="push_to_talk_setup">Set up floating mic</string>
+    <string name="push_to_talk_hold">Hold to talk</string>
+    <string name="push_to_talk_listening">Listening…</string>
+    <string name="push_to_talk_inserting">Inserting…</string>
+    <string name="push_to_talk_loading">Loading model…</string>
+    <string name="push_to_talk_permission">Open Whisper and grant microphone access to dictate.</string>
+    <string name="push_to_talk_error">Whisper could not transcribe this recording.</string>
+</resources>
