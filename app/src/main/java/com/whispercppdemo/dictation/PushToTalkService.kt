@@ -23,6 +23,7 @@ import com.whispercppdemo.R
 import com.whispercppdemo.WhisperModel
 import com.whispercppdemo.dictation.FloatingMicSettings.LOG_TAG
 import com.whispercppdemo.recorder.Recorder
+import com.whispercppdemo.recorder.HoldSettings
 import com.whispercppdemo.recorder.transcribeLive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -216,10 +217,13 @@ class PushToTalkService : AccessibilityService() {
         Log.d(LOG_TAG, "capture=${recording.id} pressed")
         dictation = scope.launch {
             try {
+                val experiment = WhisperModel.experiment
                 val text = recording.transcribeLive(
-                    decode = { audio, _ -> context.transcribeData(audio, printTimestamp = false, live = true) },
+                    decode = { audio, _ -> context.transcribeWithPrompt(audio, printTimestamp = false, live = true,
+                        initialPrompt = experiment?.settings?.prompt) },
                     onTranscript = {},
-                    previewWhileRecording = false
+                    previewWhileRecording = experiment != null,
+                    settings = experiment?.settings ?: HoldSettings()
                 ).lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ")
                 val released = releaseAt
                 if (released != null && text.isNotEmpty() && requested && editor.currentInputStarted &&
@@ -292,7 +296,7 @@ class PushToTalkService : AccessibilityService() {
     private fun dp(value: Int): Int = (resources.displayMetrics.density * value).roundToInt()
 }
 
-private fun EditorInfo.allowsDictation(): Boolean {
+internal fun EditorInfo.allowsDictation(): Boolean {
     if (inputType and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return false
     return when (inputType and InputType.TYPE_MASK_VARIATION) {
         InputType.TYPE_TEXT_VARIATION_PASSWORD,

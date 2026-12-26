@@ -1,5 +1,9 @@
 A sample Android app using [whisper.cpp](https://github.com/ggerganov/whisper.cpp/) to do voice-to-text transcriptions.
 
+For the English push-to-talk comparison on the Note, use the [PTT Lab test guide](bench/README.md).
+The optional debug build installs alongside the regular app and includes the recorder, replay runner,
+editor tests and three keyboard display modes.
+
 To use:
 
 1. Select a model from the [whisper.cpp repository](https://github.com/ggerganov/whisper.cpp/tree/master/models).[^1]

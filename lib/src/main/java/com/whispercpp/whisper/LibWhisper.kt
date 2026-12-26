@@ -22,6 +22,14 @@ class WhisperContext private constructor(private var ptr: Long) {
         printTimestamp: Boolean = true,
         live: Boolean = false,
         onPartialTranscript: ((String) -> Unit)? = null
+    ): String = transcribeWithPrompt(data, printTimestamp, live, null, onPartialTranscript)
+
+    suspend fun transcribeWithPrompt(
+        data: FloatArray,
+        printTimestamp: Boolean,
+        live: Boolean,
+        initialPrompt: String?,
+        onPartialTranscript: ((String) -> Unit)? = null
     ): String = withContext(scope.coroutineContext) {
         require(ptr != 0L)
         val numThreads = WhisperCpuConfig.preferredThreadCount
@@ -39,7 +47,11 @@ class WhisperContext private constructor(private var ptr: Long) {
                 }
             }
         }
-        val result = WhisperLib.fullTranscribe(ptr, numThreads, data, listener, live)
+        val prompt = initialPrompt?.takeIf { it.isNotBlank() }?.let {
+            require('\u0000' !in it)
+            (it + '\u0000').encodeToByteArray()
+        }
+        val result = WhisperLib.fullTranscribe(ptr, numThreads, data, listener, live, prompt)
         check(result == 0) { "Whisper transcription failed (error $result)" }
         val textCount = WhisperLib.getTextSegmentCount(ptr)
         return@withContext buildString {
@@ -164,7 +176,8 @@ private class WhisperLib {
             numThreads: Int,
             audioData: FloatArray,
             listener: TranscriptListener?,
-            live: Boolean
+            live: Boolean,
+            prompt: ByteArray?
         ): Int
         external fun getTextSegmentCount(contextPtr: Long): Int
         external fun getTextSegment(contextPtr: Long, index: Int): String
