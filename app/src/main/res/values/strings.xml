@@ -7,6 +7,9 @@
     <string name="push_to_talk_option">Floating push to talk</string>
     <string name="push_to_talk_grant_microphone">Allow microphone access</string>
     <string name="push_to_talk_open_accessibility">Enable Whisper push to talk in Accessibility</string>
+    <string name="push_to_talk_freeze_title">BOOX may have frozen Whisper</string>
+    <string name="push_to_talk_freeze_hint">In BOOX Settings, go to Apps &amp; Notifications → Freeze Settings and turn off freezing for %1$s. If the floating button is missing, turn on Whisper push to talk in Accessibility.</string>
+    <string name="push_to_talk_freeze_accessibility">Open Accessibility</string>
     <string name="push_to_talk_hold">Hold to talk</string>
     <string name="push_to_talk_listening">Listening…</string>
     <string name="push_to_talk_inserting">Inserting…</string>
