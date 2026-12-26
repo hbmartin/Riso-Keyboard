@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <application android:name=".bench.LabApplication" android:allowBackup="false" tools:replace="android:allowBackup">
+        <activity android:name=".bench.ProbeActivity" android:exported="false" />
+        <activity android:name=".bench.CollectionActivity" android:label="PTT Lab recordings"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".bench.DictationKeyboard" android:exported="true"
+            android:label="PTT Lab dictation" android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data android:name="android.view.im" android:resource="@xml/lab_ime" />
+        </service>
+    </application>
+</manifest>

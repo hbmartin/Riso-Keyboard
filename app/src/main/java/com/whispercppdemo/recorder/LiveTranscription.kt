@@ -4,6 +4,8 @@ import android.util.Log
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private const val LEADING_SILENCE_SAMPLES = SAMPLE_RATE / 5
@@ -12,12 +14,29 @@ private const val FIRST_PREVIEW_SAMPLES = SAMPLE_RATE * 2
 private const val PREVIEW_STEP_SAMPLES = SAMPLE_RATE * 3 / 2
 private const val MAX_CHUNK_SAMPLES = SAMPLE_RATE * 8
 private const val MIN_DECODE_SAMPLES = SAMPLE_RATE + FRAME_SAMPLES
-private const val SILENCE_POWER = 128 * 128
+internal enum class HoldPolicy(val startSamples: Int) {
+    LIVE(0), RELEASE(Int.MAX_VALUE), AFTER_2S(2 * SAMPLE_RATE), AFTER_5S(5 * SAMPLE_RATE)
+}
+
+internal data class HoldSettings(
+    val policy: HoldPolicy = HoldPolicy.LIVE,
+    val silenceRms: Int = 128,
+    val prompt: String? = null
+) {
+    init { require(silenceRms in 1..32767) }
+}
+
+internal interface StreamObserver {
+    fun consumed(samples: Int)
+    fun discarded(samples: Int)
+    fun decoding(kind: String, samples: Int)
+}
 
 internal suspend fun Recorder.transcribeLive(
     decode: suspend (FloatArray, (String) -> Unit) -> String,
     onTranscript: (String) -> Unit,
-    previewWhileRecording: Boolean = true
+    previewWhileRecording: Boolean = true,
+    settings: HoldSettings = HoldSettings()
 ): String = coroutineScope {
     // Buffer up to 30 seconds while inference runs on Whisper's worker.
     val frames = Channel<ShortArray>(capacity = 300)
@@ -30,7 +49,8 @@ internal suspend fun Recorder.transcribeLive(
             frames.close()
         }
     }
-    transcribeLiveFrames(frames, decode, onTranscript, shouldPreview = { previewWhileRecording && !isStopping }, captureId = id)
+    transcribeLiveFrames(frames, decode, onTranscript, shouldPreview = { previewWhileRecording },
+        captureId = id, settings = settings, released = { isStopping })
 }
 
 internal suspend fun transcribeLiveFrames(
@@ -38,20 +58,51 @@ internal suspend fun transcribeLiveFrames(
     decode: suspend (FloatArray, (String) -> Unit) -> String,
     onTranscript: (String) -> Unit,
     shouldPreview: () -> Boolean = { true },
-    captureId: Int? = null
+    captureId: Int? = null,
+    settings: HoldSettings = HoldSettings(),
+    released: () -> Boolean = { false },
+    observer: StreamObserver? = null
 ): String {
-    val audio = AudioWindow()
-    val confirmed = StringBuilder()
-    var lastPreviewAt = 0
-    var pass = 0
+    val stream = HoldStream(settings, decode, onTranscript, captureId, observer)
+    var next = frames.receiveCatching()
+    while (next.isSuccess) {
+        val frame = next.getOrThrow()
+        next = frames.tryReceive()
+        // Drain every frame. Drop optional previews when inference is behind capture.
+        val caughtUp = next.isFailure && !next.isClosed
+        stream.feed(frame, caughtUp && shouldPreview(), released() || next.isClosed)
+        if (caughtUp) next = frames.receiveCatching()
+    }
+    next.exceptionOrNull()?.let { throw it }
+    return stream.finish()
+}
 
-    suspend fun decodeWindow(samples: FloatArray, kind: String): String {
+/** Shared by real capture, paced replay and deterministic, unpaced frame tests. */
+internal class HoldStream(
+    private val settings: HoldSettings,
+    private val decode: suspend (FloatArray, (String) -> Unit) -> String,
+    private val onTranscript: (String) -> Unit,
+    private val captureId: Int? = null,
+    private val observer: StreamObserver? = null
+) {
+    private val audio = AudioWindow(settings.silenceRms, observer)
+    private val confirmed = StringBuilder()
+    private var lastPreviewAt = 0
+    private var lastPreview = ""
+    private var pass = 0
+    private var elapsed = 0
+    private var live = settings.policy == HoldPolicy.LIVE
+
+    private suspend fun decodeWindow(samples: FloatArray, kind: String): String {
+        currentCoroutineContext().ensureActive()
+        observer?.decoding(kind, samples.size)
         val currentPass = ++pass
         val startedAt = System.nanoTime()
         if (captureId != null) {
             Log.d(AUDIO_LOG_TAG, "capture=$captureId decode=$currentPass start kind=$kind samples=${samples.size}")
         }
         val text = decode(samples) { onTranscript(confirmed.toString() + it) }.trim()
+        currentCoroutineContext().ensureActive()
         if (captureId != null) {
             val elapsed = (System.nanoTime() - startedAt) / 1_000_000
             Log.d(AUDIO_LOG_TAG, "capture=$captureId decode=$currentPass done elapsed_ms=$elapsed chars=${text.length}")
@@ -59,46 +110,61 @@ internal suspend fun transcribeLiveFrames(
         return text
     }
 
-    suspend fun updateTranscript(finishing: Boolean, allowPreview: Boolean) {
+    suspend fun feed(frame: ShortArray, allowPreview: Boolean = true, released: Boolean = false) {
+        require(frame.size in 1..FRAME_SAMPLES)
+        elapsed += frame.size
+        observer?.consumed(frame.size)
+        audio.add(frame)
+        // The gate covers pause-triggered decodes too. Use elapsed audio, including silence.
+        if (!live && elapsed >= settings.policy.startSamples && !released) live = true
+        if (!live) return
+        updateTranscript(finishing = false, allowPreview = allowPreview && !released)
+    }
+
+    private suspend fun updateTranscript(finishing: Boolean, allowPreview: Boolean) {
         audio.trimLeadingSilence()
-        val boundary = audio.commitBoundary(finishing)
-        if (boundary > 0) {
-            val text = decodeWindow(audio.samples(boundary), if (finishing) "final" else "segment")
+        while (true) {
+            val boundary = if (live) audio.commitBoundary(finishing) else audio.wholeSpeech()
+            if (boundary == 0) break
+            // A preview is final only if its exact audio is still the entire window.
+            val text = if (finishing && lastPreviewAt > 0 && lastPreviewAt == audio.sampleCount &&
+                boundary == audio.size && settings.policy != HoldPolicy.LIVE) {
+                lastPreview
+            } else decodeWindow(audio.samples(boundary), if (finishing) "final" else "segment")
             if (text.isNotEmpty()) confirmed.appendLine(text)
             audio.discard(boundary)
             lastPreviewAt = 0
             onTranscript(confirmed.toString())
-        } else if (allowPreview && audio.sampleCount >= FIRST_PREVIEW_SAMPLES &&
+            audio.trimLeadingSilence()
+        }
+        if (allowPreview && audio.sampleCount >= FIRST_PREVIEW_SAMPLES &&
             (lastPreviewAt == 0 || audio.sampleCount - lastPreviewAt >= PREVIEW_STEP_SAMPLES)
         ) {
             val text = decodeWindow(audio.samples(), "preview")
             lastPreviewAt = audio.sampleCount
+            lastPreview = text
             onTranscript(confirmed.toString() + text)
         }
     }
 
-    var next = frames.receiveCatching()
-    while (next.isSuccess) {
-        audio.add(next.getOrThrow())
-        next = frames.tryReceive()
-        // Keep every boundary, but skip previews while newer frames are already buffered.
-        val caughtUp = next.isFailure && !next.isClosed
-        updateTranscript(finishing = false, allowPreview = caughtUp && shouldPreview())
-        if (caughtUp) next = frames.receiveCatching()
+    suspend fun finish(): String {
+        currentCoroutineContext().ensureActive()
+        updateTranscript(finishing = true, allowPreview = false)
+        if (captureId != null) Log.d(AUDIO_LOG_TAG, "capture=$captureId stream_finished decodes=$pass chars=${confirmed.length}")
+        return confirmed.toString().trimEnd()
     }
-    next.exceptionOrNull()?.let { throw it }
-    updateTranscript(finishing = true, allowPreview = false)
-    if (captureId != null) Log.d(AUDIO_LOG_TAG, "capture=$captureId stream_finished decodes=$pass chars=${confirmed.length}")
-    return confirmed.toString().trimEnd()
 }
 
-private class AudioWindow {
-    private class Frame(val samples: ShortArray) {
+private class AudioWindow(silenceRms: Int, private val observer: StreamObserver?) {
+    private val silencePower = silenceRms * silenceRms
+    private inner class Frame(val samples: ShortArray) {
         val power = samples.sumOf { it.toLong() * it } / samples.size
-        val quiet = power < SILENCE_POWER
+        val quiet = power < silencePower
     }
 
     private val frames = ArrayDeque<Frame>()
+    val size get() = frames.size
+    fun wholeSpeech() = if (frames.any { !it.quiet }) frames.size else 0
     var sampleCount = 0
         private set
 
@@ -153,8 +219,10 @@ private class AudioWindow {
     }
 
     fun discard(count: Int) {
+        val before = sampleCount
         repeat(count) {
             sampleCount -= frames.removeFirst().samples.size
         }
+        observer?.discarded(before - sampleCount)
     }
 }

@@ -21,6 +21,16 @@ android {
 
     }
 
+    if (project.hasProperty("pttBench")) {
+        buildTypes.debug.applicationIdSuffix ".pttlab"
+        sourceSets.debug {
+            java.srcDir "src/pttLab/java"
+            manifest.srcFile "src/pttLab/AndroidManifest.xml"
+            res.srcDir "src/pttLab/res"
+        }
+        sourceSets.androidTest.java.srcDir "src/pttLabTest/java"
+    }
+
     buildTypes {
         release {
             signingConfig signingConfigs.debug
@@ -58,7 +68,9 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
-    androidTestImplementation "androidx.compose.ui:ui-test-junit4:1.5.0"
+    if (!project.hasProperty("pttBench")) {
+        androidTestImplementation "androidx.compose.ui:ui-test-junit4:1.5.0"
+    }
     debugImplementation "androidx.compose.ui:ui-tooling:1.5.0"
     debugImplementation "androidx.compose.ui:ui-test-manifest:1.5.0"
 }

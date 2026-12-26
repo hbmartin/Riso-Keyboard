@@ -274,7 +274,7 @@ static void preview_new_segments(struct whisper_context *ctx, struct whisper_sta
 JNIEXPORT jint JNICALL
 Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
         JNIEnv *env, jobject thiz, jlong context_ptr, jint num_threads, jfloatArray audio_data,
-        jobject listener, jboolean live) {
+        jobject listener, jboolean live, jbyteArray prompt) {
     UNUSED(thiz);
     struct whisper_context *context = (struct whisper_context *) context_ptr;
     const jsize audio_data_length = (*env)->GetArrayLength(env, audio_data);
@@ -325,10 +325,20 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
     if (audio_data_arr == NULL) {
         return -1;
     }
+    // Standard UTF-8, including the trailing NUL. Borrow only for this call.
+    jbyte *prompt_bytes = prompt ? (*env)->GetByteArrayElements(env, prompt, NULL) : NULL;
+    if (prompt != NULL && prompt_bytes == NULL) {
+        (*env)->ReleaseFloatArrayElements(env, audio_data, audio_data_arr, JNI_ABORT);
+        return -1;
+    }
+    params.initial_prompt = (const char *) prompt_bytes;
     whisper_reset_timings(context);
 
     LOGI("About to run whisper_full");
     const int status = whisper_full(context, params, audio_data_arr, audio_data_length);
+    if (prompt_bytes != NULL) {
+        (*env)->ReleaseByteArrayElements(env, prompt, prompt_bytes, JNI_ABORT);
+    }
     if (status != 0) {
         LOGW("Failed to run the model: %d", status);
     } else {

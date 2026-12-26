@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Whisper PTT Lab</string>
+    <string name="push_to_talk_service">PTT Lab floating mic</string>
+</resources>
