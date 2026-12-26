@@ -154,9 +154,9 @@ class PushToTalkService : AccessibilityService() {
 
     private fun beginDictation(): Boolean {
         if (recorder != null) return false
-        val inputMethod = inputMethod
-        if (!inputMethod.currentInputStarted || inputMethod.currentInputEditorInfo?.allowsDictation() != true) return false
-        val connection = inputMethod.currentInputConnection ?: return false
+        val editor = inputMethod ?: return false
+        if (!editor.currentInputStarted || editor.currentInputEditorInfo?.allowsDictation() != true) return false
+        val connection = editor.currentInputConnection ?: return false
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, R.string.push_to_talk_permission, Toast.LENGTH_SHORT).show()
             return false
@@ -173,8 +173,8 @@ class PushToTalkService : AccessibilityService() {
                     decode = { audio, _ -> context.transcribeData(audio, printTimestamp = false, live = true) },
                     onTranscript = {}
                 ).lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ")
-                if (text.isNotEmpty() && inputMethod.currentInputStarted &&
-                    inputMethod.currentInputEditorInfo?.allowsDictation() == true
+                if (text.isNotEmpty() && editor.currentInputStarted &&
+                    editor.currentInputEditorInfo?.allowsDictation() == true
                 ) {
                     connection.commitText(text, 1, null)
                 }
