@@ -67,7 +67,7 @@ class PushToTalkService : AccessibilityService() {
     private val gesture by lazy {
         MicGesture(ViewConfiguration.get(this).scaledTouchSlop, (48 * resources.displayMetrics.density).roundToInt())
     }
-    private val undo = MicUndo(scope, ::updateMic)
+    private val undo = MicUndo(scope, redraw = ::updateMic)
     private var model: WhisperContext? = null
     private var modelLoad: Job? = null
     private var recorder: Recorder? = null
@@ -225,7 +225,7 @@ class PushToTalkService : AccessibilityService() {
             undo.clear()
             return
         }
-        editor.currentInputConnection?.let(undo::undo)
+        editor.currentInputConnection?.let { undo.undo(ConnectionEditor(it)) }
     }
 
     private fun beginDictation(): Boolean {
@@ -251,7 +251,8 @@ class PushToTalkService : AccessibilityService() {
         recorder = recording
         session = hold
         retry = false
-        undo.prepare(connection)
+        val undoEditor = ConnectionEditor(connection)
+        undo.prepare(undoEditor)
         startedAt = SystemClock.elapsedRealtime()
         ticker = scope.launch {
             while (true) {
@@ -297,7 +298,7 @@ class PushToTalkService : AccessibilityService() {
                 if (hold.claim(result, eligible)) {
                     lastCommitId = recording.id
                     connection.commitText(result.text, 1, null)
-                    undo.committed(connection, result.text)
+                    undo.committed(undoEditor, result.text)
                     val elapsed = (System.nanoTime() - checkNotNull(hold.releaseNs)) / 1_000_000
                     Log.d(LOG_TAG, "$tag insert_requested chars=${result.text.length} release_to_insert_ms=$elapsed")
                     if (outcome == HoldOutcome.INTERRUPTED) {
@@ -365,7 +366,8 @@ class PushToTalkService : AccessibilityService() {
 
     private fun updateMic() {
         val button = mic ?: return
-        val hold = session
+        // A cancelled session stays set until the decoder lets go of the worker.
+        val hold = session?.takeUnless { it.invalidated }
         val pressed = hold != null && hold.releaseNs == null && !gesture.dragging
         val listening = pressed && hold?.interrupted == false
         val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000
@@ -379,7 +381,8 @@ class PushToTalkService : AccessibilityService() {
             retry -> getString(R.string.push_to_talk_retry)
             else -> ""
         }
-        button.render(status, listening, gesture.handsFree && listening, undo.visible)
+        // Locking the screen discards the take, so do not let it time out before the text is inserted.
+        button.render(status, listening, gesture.handsFree && listening, undo.visible, keepScreenOn = hold != null)
     }
 
     private fun showFailure(failure: Exception) {

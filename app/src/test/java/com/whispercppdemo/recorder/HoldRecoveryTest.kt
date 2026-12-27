@@ -86,6 +86,11 @@ class HoldRecoveryTest {
     }
 
     @Test fun cancellationAndIneligibleFieldsCannotBeRevived() = runBlocking {
+        val dropped = HoldSession(regular)
+        dropped.cancel()
+        dropped.release()
+        assertTrue(dropped.invalidated)
+        assertNull(dropped.releaseNs)
         val late = HoldSession(regular)
         late.release()
         late.cancel()

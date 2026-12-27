@@ -1,11 +1,11 @@
 package com.whispercppdemo.dictation
 
 import android.accessibilityservice.InputMethod.AccessibilityInputConnection
-import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -34,81 +34,108 @@ internal data class MicEdit(val expected: EditorSlice, val from: Int, val replac
     val selected = expected.copy(start = from - expected.offset)
 }
 
-/** Main-thread lifetime. Discard all editor text on expiry, focus change or a new take. */
+/** The editor calls Undo needs. Commands and reads reach the editor in call order. */
+internal interface UndoEditor {
+    /** Blocks. Null when the editor declines or takes too long. */
+    fun read(before: Int, after: Int): EditorSlice?
+    fun select(start: Int, end: Int)
+    /** Ends any composing text first, then replaces the selection. */
+    fun commit(text: String)
+}
+
 @RequiresApi(33)
-internal class MicUndo(private val scope: CoroutineScope, private val redraw: () -> Unit) {
+internal class ConnectionEditor(private val connection: AccessibilityInputConnection) : UndoEditor {
+    override fun read(before: Int, after: Int) = try {
+        connection.getSurroundingText(before, after, 0)
+            ?.takeIf { it.text.length <= EditorSlice.LIMIT + 2 * EditorSlice.CONTEXT }
+            ?.let { EditorSlice(it.text.toString(), it.offset, it.selectionStart, it.selectionEnd) }
+    } catch (_: RuntimeException) {
+        null
+    }
+
+    override fun select(start: Int, end: Int) = connection.setSelection(start, end)
+    override fun commit(text: String) = connection.commitText(text, 1, null)
+}
+
+/** Main-thread lifetime. Discard all editor text on expiry, focus change or a new take. */
+internal class MicUndo(
+    private val scope: CoroutineScope,
+    private val offerMs: Long = UNDO_MS,
+    private val redraw: () -> Unit
+) {
     private var read: Job? = null
     private var expiry: Job? = null
     private var before: EditorSlice? = null
     private var edit: MicEdit? = null
-    private var deadline = 0L
     private var selecting = false
     var visible = false
         private set
 
     // Remote editors can block or decline the request. Never wait on them to start or finish a take.
-    private suspend fun snapshot(connection: AccessibilityInputConnection, extra: Int = 0) =
-        withContext(Dispatchers.IO) {
-            try {
-                connection.getSurroundingText(EditorSlice.CONTEXT + extra, EditorSlice.CONTEXT, 0)
-                    ?.takeIf { it.text.length <= EditorSlice.LIMIT + 2 * EditorSlice.CONTEXT }
-                    ?.let { EditorSlice(it.text.toString(), it.offset, it.selectionStart, it.selectionEnd) }
-            } catch (_: RuntimeException) {
-                null
-            }
-        }
+    private suspend fun snapshot(editor: UndoEditor, extra: Int = 0) =
+        withContext(Dispatchers.IO) { editor.read(EditorSlice.CONTEXT + extra, EditorSlice.CONTEXT) }
 
-    fun prepare(connection: AccessibilityInputConnection) {
+    fun prepare(editor: UndoEditor) {
         clear()
-        read = scope.launch { before = snapshot(connection) }
+        read = scope.launch { before = snapshot(editor) }
     }
 
-    fun committed(connection: AccessibilityInputConnection, text: String) {
+    fun committed(editor: UndoEditor, text: String) {
         val change = before?.afterInserting(text)
         clear()
         if (change == null) return
         edit = change
-        deadline = SystemClock.elapsedRealtime() + UNDO_MS
         expiry = scope.launch {
-            delay(UNDO_MS)
+            delay(offerMs)
             clear()
         }
         read = scope.launch {
-            if (snapshot(connection, change.length) == change.expected && current(change)) {
+            if (snapshot(editor, change.length) == change.expected) {
                 visible = true
                 redraw()
             } else clear()
         }
     }
 
-    private fun current(change: MicEdit) = edit === change && SystemClock.elapsedRealtime() < deadline
-
     fun selectionChanged(start: Int, end: Int) {
         val change = edit ?: return
         if (end != change.caret || start != (if (selecting) change.from else change.caret)) clear()
     }
 
-    fun undo(connection: AccessibilityInputConnection) {
+    fun undo(editor: UndoEditor) {
         val change = edit ?: return
-        if (!visible || !current(change)) return
+        if (!visible) return
+        // The tap was in time. A slow editor must not let the offer expire underneath it.
+        expiry?.cancel()
         visible = false
         redraw()
         read = scope.launch {
+            var highlighted = false
             try {
-                if (snapshot(connection, change.length) != change.expected || !current(change)) return@launch
-                if (change.replaced.isEmpty()) {
-                    connection.deleteSurroundingText(change.length, 0)
-                } else {
-                    // An editor may ignore setSelection. Never paste the old text at an unverified cursor.
-                    selecting = true
-                    connection.setSelection(change.from, change.caret)
-                    if (snapshot(connection) != change.selected || !current(change)) return@launch
-                    connection.commitText(change.replaced, 1, null)
-                    connection.setSelection(change.from, change.from + change.replaced.length)
+                if (snapshot(editor, change.length) != change.expected) return@launch
+                // Replace an exact range. deleteSurroundingText counts back from the keyboard's composing
+                // text instead of the cursor. An editor may ignore the selection, so verify it first.
+                selecting = true
+                highlighted = true
+                editor.select(change.from, change.caret)
+                if (snapshot(editor) != change.selected) return@launch
+                editor.commit(change.replaced)
+                highlighted = false
+                if (change.replaced.isNotEmpty()) {
+                    editor.select(change.from, change.from + change.replaced.length)
                 }
             } finally {
+                if (highlighted) withContext(NonCancellable) { unselect(editor, change) }
                 if (edit === change) clear()
             }
+        }
+    }
+
+    /** The next key would replace a selected insertion. Leave a cursor that has moved elsewhere alone. */
+    private suspend fun unselect(editor: UndoEditor, change: MicEdit) {
+        val now = snapshot(editor)
+        if (now == null || (now.offset + now.start == change.from && now.offset + now.end == change.caret)) {
+            editor.select(change.caret, change.caret)
         }
     }
 
