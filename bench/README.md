@@ -74,7 +74,11 @@ Keep power and display settings consistent. Each block requests a partial wake l
 
 ## Collect the personal recordings
 
-Open **PTT Lab recordings** on the Note. Choose a slot, tap Record, allow the microphone if desired, then tap Record again if prompted. Stop, listen, type exactly what was said and save. Recording stops if the activity loses focus. A saved clip changes only when you explicitly replace it. A mismatched duration must be retried.
+Open **PTT Lab recordings** on the Note. The [Phase 3 script](PHASE3.md) is built in. The recorder starts at the first unfinished slot and shows 24 home takes followed by six office takes. Use **Next** or the slot menu to move between them.
+
+Tap **Record**, allow microphone access and tap again if prompted. Read the displayed email, then tap **Stop** and **Listen**. If you said the words as shown, tap **Save recording**. Otherwise edit the reference to match the audio before saving. A saved clip changes only when you explicitly replace it. Use **Save wording** to correct a saved reference without replacing the audio. Switching apps while recording discards the current take. Retry any take outside its duration range.
+
+Each new soft take uses the corresponding saved ordinary wording when available. Previously saved references take priority over the script. Empty holds show a background cue with no reference. The later vocabulary trials use your own examples. The script supplies scoring references only and is never used as a Whisper prompt.
 
 | Group | Measured length | Aim for |
 |---|---|---:|

@@ -3,30 +3,48 @@ package com.whispercppdemo.bench
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
 import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.InputType
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.EditorInfo
 import android.widget.*
+import com.whispercppdemo.R
 import com.whispercppdemo.recorder.Recorder
 import com.whispercppdemo.recorder.SAMPLE_RATE
 import java.io.File
 import kotlinx.coroutines.*
+import org.json.JSONObject
 
 /** Private WAVs and reference text. Nothing starts until the user taps Record. */
 class CollectionActivity : Activity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val targets = listOf("under 2", "2 to <5", "5 to <15", "15 to <30", "30 to 60", "over 60")
-    private val slots = buildList {
-        for (i in 1..6) for (kind in listOf("ordinary", "term", "soft", "office", "empty"))
-            add("personal/$i-$kind")
-        for (track in listOf("room", "fan", "typing", "voices")) add("personal/$track")
-        for (i in 1..6) for (kind in listOf("target", "similar", "unrelated"))
-            add("vocabulary/$i-$kind")
-    }
     private val root by lazy { filesDir.resolve("ptt/recordings") }
+    private val script by lazy {
+        val text = resources.openRawResource(R.raw.personal_script).bufferedReader().use { it.readText() }
+        RecordingScript(root, JSONObject(text))
+    }
+    private val slots by lazy {
+        buildList {
+            addAll(script.personal)
+            for (track in listOf("room", "fan", "typing", "voices")) add("personal/$track")
+            for (i in 1..6) for (kind in listOf("target", "similar", "unrelated"))
+                add("vocabulary/$i-$kind")
+        }
+    }
     private lateinit var slot: Spinner
+    private lateinit var next: Button
+    private lateinit var progress: TextView
+    private lateinit var cue: TextView
+    private lateinit var reading: ScrollView
+    private lateinit var caption: TextView
     private lateinit var words: EditText
     private lateinit var status: TextView
     private lateinit var record: Button
@@ -44,24 +62,35 @@ class CollectionActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        val pad = (16 * resources.displayMetrics.density).toInt()
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val pad = (24 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad, pad, pad)
+            setPadding(pad, pad, pad, pad / 2)
+            isFocusableInTouchMode = true
         }
-        fun label(value: String, size: Float) = TextView(this).apply {
+        fun row() = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            body.addView(this, -1, -2)
+        }
+        fun LinearLayout.label(value: String, size: Float) = TextView(context).apply {
+            setTextColor(Color.BLACK)
             textSize = size
             text = value
-            body.addView(this)
+            this@label.addView(this)
         }
-        fun button(value: String, action: () -> Unit) = Button(this).apply {
+        fun LinearLayout.button(value: String, action: () -> Unit) = Button(context).apply {
             isAllCaps = false
             text = value
             setOnClickListener { action() }
-            body.addView(this)
+            this@button.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        label("PTT Lab recordings", 24f)
-        label("Use fictional email text. Record the ordinary sentence again softly. Use staged voices only. Save after checking the audio and exact wording.", 16f)
+        val header = row()
+        header.label("PTT Lab recordings", 21f).apply {
+            setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        progress = header.label("", 15f)
+        val navigation = row()
         slot = Spinner(this).apply {
             adapter = ArrayAdapter(this@CollectionActivity, android.R.layout.simple_spinner_dropdown_item,
                 slots.map { id ->
@@ -69,15 +98,41 @@ class CollectionActivity : Activity() {
                     if (i == null) "Background · ${id.substringAfter('/')}"
                     else "${id.substringAfterLast('-').replaceFirstChar(Char::uppercase)} · ${targets[i-1]} s"
                 })
-            body.addView(this)
+            navigation.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
+            val resume = state?.getString("slot")?.takeIf { it in slots }
+                ?: script.personal.firstOrNull { !script.saved(it) }
+            setSelection(slots.indexOf(resume).coerceAtLeast(0))
         }
+        next = Button(this).apply {
+            isAllCaps = false
+            text = "Next"
+            setOnClickListener { slot.setSelection(slot.selectedItemPosition + 1) }
+            navigation.addView(this)
+        }
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, pad, 0, pad)
+        }
+        reading = ScrollView(this).apply {
+            addView(page)
+            body.addView(this, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        cue = page.label("", 18f).apply { setLineSpacing(0f, 1.2f) }
+        caption = page.label("", 15f).apply { setPadding(0, pad, 0, pad / 2) }
         words = EditText(this).apply {
             hint = "Exactly what you said"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             minLines = 2
-            body.addView(this)
+            textSize = 24f
+            setLineSpacing(0f, 1.18f)
+            gravity = Gravity.TOP or Gravity.START
+            page.addView(this, -1, -2)
         }
-        status = label("", 18f)
-        record = button("Record") {
+        status = body.label("", 17f)
+        val controls = row()
+        record = controls.button("Record") {
             val active = recorder
             when {
                 active != null -> {
@@ -89,7 +144,7 @@ class CollectionActivity : Activity() {
                 else -> capture()
             }
         }
-        play = button("Listen") {
+        play = controls.button("Listen") {
             stopPlayback()
             runCatching {
                 player = MediaPlayer().apply {
@@ -100,7 +155,8 @@ class CollectionActivity : Activity() {
                 }
             }.onFailure { status.text = "Could not play recording" }
         }
-        save = button("Save") {
+        val actions = row()
+        save = actions.button("Save") {
             val file = pending
             if (spoken && words.text.isBlank()) status.text = "Enter the spoken words before saving."
             else if (file != null && !file.renameTo(audio)) status.text = "Could not save audio."
@@ -110,12 +166,18 @@ class CollectionActivity : Activity() {
                 refresh()
             }
         }
-        cancel = button("Discard take") { discard() }
+        cancel = actions.button("Discard take") { discard() }
         slot.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>, view: View?, position: Int, id: Long) = refresh()
             override fun onNothingSelected(parent: AdapterView<*>) = Unit
         }
-        setContentView(ScrollView(this).apply { addView(body) })
+        setContentView(body)
+        body.requestFocus()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("slot", key)
+        super.onSaveInstanceState(outState)
     }
 
     private fun refresh() {
@@ -124,19 +186,24 @@ class CollectionActivity : Activity() {
         val seconds = ((file.length() - 44).coerceAtLeast(0)) / (2.0 * SAMPLE_RATE)
         val actual = 1 + listOf(2, 5, 15, 30).count { seconds >= it } + if (seconds > 60) 1 else 0
         val valid = seconds > 0 && (group == null || group == actual)
-        if (pending == null) {
-            val ref = if (reference.exists()) reference else root.resolve("personal/$group-ordinary.txt")
-            words.setText(if (reference.exists() || key.endsWith("-soft") && ref.isFile) ref.readText() else "")
-        }
+        progress.text = "${script.personal.count(script::saved)} / ${script.personal.size} saved"
+        progress.visibility = if (key in script.personal) View.VISIBLE else View.GONE
+        cue.text = script.cue(key)
+        caption.text = if (pending == null) "Reference · tap to edit" else "Check the wording against your recording."
+        caption.visibility = if (spoken) View.VISIBLE else View.GONE
+        words.isFocusableInTouchMode = true
+        if (pending == null) words.setText(if (spoken) script.wording(key) else "")
         words.visibility = if (spoken) View.VISIBLE else View.GONE
+        reading.scrollTo(0, 0)
         slot.isEnabled = pending == null
+        next.isEnabled = pending == null && slot.selectedItemPosition < slots.lastIndex
         play.isEnabled = file.exists()
         record.text = "Record"
         record.isEnabled = pending == null
         save.isEnabled = valid && (pending != null || spoken)
         save.text = when {
-            pending == null -> "Save wording"
-            audio.exists() -> "Replace saved recording"
+            pending != null && audio.exists() -> "Replace saved recording"
+            pending == null && spoken && audio.exists() -> "Save wording"
             else -> "Save recording"
         }
         cancel.isEnabled = pending != null
@@ -150,11 +217,16 @@ class CollectionActivity : Activity() {
 
     private fun capture() {
         stopPlayback()
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(words.windowToken, 0)
+        words.isFocusable = false
+        reading.scrollTo(0, 0)
+        caption.text = "Read aloud"
         audio.parentFile!!.mkdirs()
         val temp = File.createTempFile("take", ".wav", cacheDir)
         val current = Recorder()
         recorder = current
         slot.isEnabled = false
+        next.isEnabled = false
         play.isEnabled = false
         save.isEnabled = false
         cancel.isEnabled = true
