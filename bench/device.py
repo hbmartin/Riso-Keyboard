@@ -8,13 +8,13 @@ import time
 from pathlib import Path
 
 from corpus import PROJECT, ROOT, MODELS, NOISE, slots
-from run import Device, PACKAGE, POLICIES, PATHS, read_prompt
+from run import Device, PACKAGE, POLICIES, PATHS, read_prompt, decoder_options, decoder_settings
 
 
 def configure(device, args):
     model = args.model
     prompt = read_prompt(args.prompt)
-    config = dict(model=model, policy=args.policy, rms=args.rms, prompt=prompt)
+    config = dict(model=model, policy=args.policy, rms=args.rms, prompt=prompt, **decoder_settings(args))
     device.private("mkdir", "-p", "files/ptt")
     device.send(model + ".bin", ROOT / "models" / f"ggml-{model}.bin", MODELS[model])
     device.adb("shell", "am", "force-stop", PACKAGE)
@@ -94,6 +94,7 @@ def main():
     p.add_argument("--rms", choices=(64, 128, 256), type=int, default=128)
     p.add_argument("--prompt", type=Path)
     p.add_argument("--interface", choices=("floating", "keyboard"))
+    decoder_options(p)
     args = p.parse_args()
     if not re.fullmatch("[a-zA-Z0-9_-]+", args.run):
         p.error("Use a simple run name")

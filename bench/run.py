@@ -17,8 +17,8 @@ from verify import JFK_PCM, check_inputs, check_records, check_run
 PACKAGE = "com.whispercppdemo.pttlab"
 POLICIES = ["LIVE", "RELEASE", "AFTER_2S", "AFTER_5S"]
 SETS = dict(A="public", B="personal", C="personal", D="noise", E="vocabulary",
-            F="personal", S="public", pilot="public", diagnostic="public", editor_smoke="public")
-EXPECTED = dict(A=216, B=270, C=288, D=486, E=144, F=96, S=6, pilot=18)
+            F="personal", timing="public", stalls="public", recovery="public", S="public", pilot="public", diagnostic="public", editor_smoke="public")
+EXPECTED = dict(A=216, B=270, C=288, D=486, E=144, F=96, S=6, pilot=18, timing=288)
 
 
 def read_prompt(path):
@@ -53,9 +53,67 @@ def editor_smoke(clips, seed, models):
     return blocks
 
 
+def decoder_options(parser):
+    parser.add_argument("--no-previews", action="store_true", help="Match the regular floating microphone")
+    parser.add_argument("--no-fallback", action="store_true", help="Single greedy temperature attempt")
+    parser.add_argument("--release-timeout-ms", type=int, choices=[0, 2000, 3000, 5000], default=0)
+    parser.add_argument("--segment-timeout-ms", type=int, choices=[0, 2000, 3000, 5000, 10000], default=0)
+
+
+def decoder_settings(args):
+    # Omit defaults so pre-existing plans, hashes and reviewer keys still verify.
+    fields = {}
+    if args.no_previews:
+        fields["previews"] = False
+    if args.no_fallback:
+        fields["no_fallback"] = True
+    for name in ("release_timeout_ms", "segment_timeout_ms"):
+        if getattr(args, name):
+            fields[name] = getattr(args, name)
+    return fields
+
+
+def apply_settings(blocks, settings):
+    if not settings:
+        return
+    suffix = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:12]
+    for block in blocks:
+        for trial in block["trials"]:
+            trial.update(settings)
+            trial["id"] += "-" + suffix
+
+
+def recovery(clips):
+    """Paced editor pairs. Always follow the stall with a normal reply on the same context."""
+    source = {c["clip"]: c for c in clips}
+    trials = []
+    for limit in (2000, 3000, 5000):
+        for name in ("public-1-2", "public-1-1"):
+            trials.append(dict(source[name], id=f"recovery-{limit}-{name}", stage="F",
+                               model="base", policy="LIVE", path="floating", rms=128, prompt="",
+                               paced=True, repeat=1, previews=False, release_timeout_ms=limit))
+    return [dict(block="recovery-base", model="base", sha256=MODELS["base"], trials=trials)]
+
+
+def stalls(clips):
+    """Compare the same live PCM with and without temperature fallback, in ABBA order."""
+    source = {c["clip"]: c for c in clips}
+    trials = []
+    for name in ("public-1-2", "public-1-1", "public-6-4"):
+        for i, greedy_only in enumerate((False, True, True, False)):
+            trials.append(dict(source[name], id=f"stalls-{name}-{i}", stage="stalls",
+                               model="base", policy="LIVE", path="replay", rms=128, prompt="",
+                               paced=False, repeat=1 + i // 2, previews=False, no_fallback=greedy_only))
+    return [dict(block="stalls-base", model="base", sha256=MODELS["base"], trials=trials)]
+
+
 def schedule(stage, clips, seed, models=tuple(MODELS), prompt="", policy="AFTER_2S", rms=128,
              interface=None):
     """Return ordered cold-process blocks. A/B/C are balanced within each pass."""
+    if stage == "timing":
+        # Two public recordings per length including both historic stalls.
+        clips = [c for c in clips if c["clip"].endswith("-1") or
+                 c["clip"].endswith("-4" if c["bucket"] == 6 else "-2")]
     if stage in ("C", "F"):
         clips = [c for c in clips if c["condition"] in ("ordinary", "term")]
     if stage == "S":
@@ -71,7 +129,7 @@ def schedule(stage, clips, seed, models=tuple(MODELS), prompt="", policy="AFTER_
             raise ValueError("Only F accepts --interface floating or keyboard")
         paths = [interface]
     for path in paths:
-        for repeat in range(dict(A=3, B=3, C=2, F=2).get(stage, 1)):
+        for repeat in range(dict(A=3, B=3, C=2, timing=2, F=2).get(stage, 1)):
             order = list(clips)
             random.Random(seed + repeat).shuffle(order)
             for model in models[repeat:] + models[:repeat]:
@@ -79,6 +137,7 @@ def schedule(stage, clips, seed, models=tuple(MODELS), prompt="", policy="AFTER_
                 for index, clip in enumerate(order):
                     variants = {
                         "C": [(p, 128, "") for p in POLICIES],
+                        "timing": [(p, 128, "") for p in POLICIES],
                         "D": [("LIVE", r, "") for r in (64, 128, 256)],
                         "E": [("LIVE", 128, ""), ("LIVE", 128, prompt)],
                         "F": [(policy, rms, prompt)],
@@ -86,14 +145,14 @@ def schedule(stage, clips, seed, models=tuple(MODELS), prompt="", policy="AFTER_
                     modes = PATHS[1:] if path == "keyboard" else [path]
                     variants = [(mode, *variant) for mode in modes for variant in variants]
                     # Match the same clip's paired order across shuffled passes.
-                    shift = (clips.index(clip) if stage in ("C", "F") else index) % len(variants)
+                    shift = (clips.index(clip) if stage in ("C", "F", "timing") else index) % len(variants)
                     variants = variants[shift:] + variants[:shift]
                     if repeat % 2:
                         variants.reverse()
                     for mode, timing, threshold, hint in variants:
                         trial = dict(stage=stage, model=model, path=mode, policy=timing,
                                      rms=threshold, prompt=hint, repeat=repeat+1,
-                                     paced=stage in ("C", "F"), **clip)
+                                     paced=stage in ("C", "F", "timing"), **clip)
                         uid = hashlib.sha256(json.dumps(trial, sort_keys=True).encode()).hexdigest()[:16]
                         trial["id"] = f"{stage}-{model}-{uid}"
                         trials.append(trial)
@@ -249,13 +308,25 @@ def main():
     parser.add_argument("--prompt", type=Path)
     parser.add_argument("--blocks", type=int, help="Stop after this many uncompleted blocks")
     parser.add_argument("--cooldown", type=int, default=10)
+    decoder_options(parser)
     args = parser.parse_args()
+    if args.stage in ("stalls", "timing", "recovery"):
+        if args.model not in (None, "base"):
+            parser.error("Public tuning stages use base")
+        args.model = "base"
+        args.no_previews = True
+    if args.stage == "recovery" and (args.no_fallback or args.segment_timeout_ms or args.release_timeout_ms):
+        parser.error("recovery uses fixed release deadlines and normal fallback")
+    if args.stage == "stalls" and (args.no_fallback or args.segment_timeout_ms):
+        parser.error("stalls compares unrestricted fallback on and off")
+    if args.release_timeout_ms and args.stage not in ("timing", "C", "F", "editor_smoke"):
+        parser.error("A release deadline requires paced audio")
     if args.verify and (args.serial or args.install or args.blocks is not None):
         parser.error("--verify is offline. Omit --serial, --install and --blocks.")
     if args.install and not args.serial:
         parser.error("--install needs --serial")
     if not args.run:
-        args.run = args.stage if args.stage in ("S", "pilot", "editor_smoke", "diagnostic") else "study"
+        args.run = args.stage if args.stage in ("S", "pilot", "editor_smoke", "diagnostic", "timing", "stalls", "recovery") else "study"
     if not re.fullmatch("[a-zA-Z0-9_-]+", args.run):
         parser.error("Use a simple run name")
     if args.stage == "F" and (not args.model or not args.interface):
@@ -272,7 +343,11 @@ def main():
     if args.stage == "E":
         clips += [c for c in json.loads((ROOT / "personal.json").read_text()) if c["condition"] == "empty"]
     models = [args.model] if args.model else list(MODELS)
-    if args.stage == "diagnostic":
+    if args.stage == "recovery":
+        blocks = recovery(clips)
+    elif args.stage == "stalls":
+        blocks = stalls(clips)
+    elif args.stage == "diagnostic":
         clip = next((r for r in clips if r["clip"] == args.clip), None)
         if not args.model or clip is None:
             parser.error("Specify --model and --clip with an ID from public.json")
@@ -282,6 +357,7 @@ def main():
     else:
         blocks = schedule(args.stage, clips, args.seed, models,
                           read_prompt(args.prompt), args.policy, args.rms, args.interface)
+    apply_settings(blocks, decoder_settings(args))
     print(f"{len(blocks)} blocks, {sum(len(b['trials']) for b in blocks)} trials", flush=True)
     check_inputs(clips, models, public=SETS[args.stage] == "public")
     out = ROOT / "runs" / args.run
@@ -309,6 +385,7 @@ def main():
         candidate = out / "finalist.json"
         first = blocks[0]["trials"][0]
         settings = {key: first[key] for key in ("model", "policy", "rms", "prompt")}
+        settings.update(decoder_settings(args))
         if candidate.exists() and json.loads(candidate.read_text()) != settings:
             parser.error("Finalist settings changed. Choose a new --run for each configuration.")
         candidate.write_text(json.dumps(settings, indent=2) + "\n")

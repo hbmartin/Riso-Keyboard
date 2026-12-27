@@ -70,25 +70,53 @@ def check_records(folder, block):
             continue
         if "unconsumed_samples" not in event or any("prompted" not in c for c in event["calls"]):
             raise ValueError(f"{uid}: missing audio or prompt tracking. Older logs can still be read by report.py.")
-        if event.get("consumed_samples") != trial["samples"] or event.get("unconsumed_samples") != 0:
+        interrupted = event.get("outcome") in ("INTERRUPTED", "TIMED_OUT")
+        if any(name in trial for name in ("previews", "no_fallback", "release_timeout_ms", "segment_timeout_ms")):
+            if (event.get("previews") != trial.get("previews", True)
+                    or event.get("no_fallback") != trial.get("no_fallback", False)
+                    or event.get("outcome") not in ("INTERRUPTED", "TIMED_OUT", "COMPLETED")):
+                raise ValueError(f"{uid}: decoder configuration mismatch")
+        if bool(event.get("timed_out")) != interrupted:
+            raise ValueError(f"{uid}: unexpected timeout status")
+        if interrupted:
+            if (not event.get("timed_out") or not event["calls"]
+                    or event["calls"][-1].get("status") != "timed_out"
+                    or not (trial.get("segment_timeout_ms") or trial.get("release_timeout_ms"))
+                    or event.get("abort_latency_ms", -1) < 0 or not math.isfinite(event["abort_latency_ms"])
+                    or bool(output["text"]) != (event["outcome"] == "INTERRUPTED")
+                    or (trial["bucket"] <= 2 and output["text"])):
+                raise ValueError(f"{uid}: invalid timeout recovery")
+        remaining = event.get("unconsumed_samples", -1)
+        if (not 0 <= remaining <= trial["samples"]
+                or event.get("consumed_samples", -1) != trial["samples"] - remaining
+                or (remaining and not interrupted)):
             raise ValueError(f"{uid}: incomplete audio")
+        if uid.startswith("recovery-"):
+            committed = bool(output["text"])
+            if (event.get("commits") != int(committed) or event.get("commit_accepted") != committed
+                    or event.get("editor_matches") is not True or event.get("ready") is not True
+                    or (trial["clip"] == "public-1-1" and not committed)):
+                raise ValueError(f"{uid}: recovery left an incorrect field or failed the next hold")
         total = previous = 0
         for call in event["calls"]:
             start, end = call["start_ms"], call["end_ms"]
             if (not previous <= start <= end or not math.isfinite(end)
                     or call["samples"] <= 0 or call["prompted"] != bool(trial["prompt"])):
                 raise ValueError(f"{uid}: invalid decoder trace")
+            if (not trial.get("previews", True) and call.get("kind") == "preview"
+                    or trial.get("no_fallback") and call.get("fallbacks") != 0):
+                raise ValueError(f"{uid}: unexpected preview or fallback")
             total += end - start
             previous = end
         if not math.isclose(total, event["decode_ms"], abs_tol=0.001):
             raise ValueError(f"{uid}: decoder total disagrees with calls")
         if trial["paced"]:
-            elapsed = event.get("release_to_transcript_ms", -1)
+            elapsed = event.get("release_to_ready_ms" if interrupted else "release_to_transcript_ms", -1)
             if elapsed < 0 or not math.isfinite(elapsed):
                 raise ValueError(f"{uid}: missing paced release timing")
         elif any(k.startswith("release_") for k in event):
             raise ValueError(f"{uid}: accelerated trial contains release timing")
-    return sum("error" in e or e.get("editor_matches") is False for e in events)
+    return sum("error" in e or e.get("editor_matches") is False or bool(e.get("timed_out")) for e in events)
 
 
 def check_run(root, blocks, seed):

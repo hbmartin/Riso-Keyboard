@@ -1,23 +1,23 @@
-A sample Android app using [whisper.cpp](https://github.com/ggerganov/whisper.cpp/) to do voice-to-text transcriptions.
+# Riso Keyboard for Android
 
-For the English push-to-talk comparison on the Note, use the [PTT Lab test guide](bench/README.md).
-The optional debug build installs alongside the regular app and includes the recorder, replay runner,
-editor tests and three keyboard display modes.
+Hold the floating microphone to dictate English into an editable field with your usual keyboard. Whisper runs locally. The regular app uses the multilingual `base` model with English decoding. The optional [PTT Lab](bench/README.md) installs alongside it and retains the three-model comparison, recorder and editor experiments.
 
-To use:
+## Build the regular app
 
-1. Select a model from the [whisper.cpp repository](https://github.com/ggerganov/whisper.cpp/tree/master/models).[^1]
-2. Copy the model to the "app/src/main/assets/models" folder.
-3. Select a sample audio file (for example, [jfk.wav](https://github.com/ggerganov/whisper.cpp/raw/master/samples/jfk.wav)).
-4. Copy the sample to the "app/src/main/assets/samples" folder.
-5. Select the "release" active build variant, and use Android Studio to run and deploy to your device.
-[^1]: I recommend the tiny or base models for running on an Android device.
+Keep this Android project inside the full whisper.cpp source tree. Use the [lab prerequisites](bench/README.md#set-up-once). Put [ggml-base.bin](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.bin) in `.ptt-lab/models/` or pass `-PwhisperBaseModel=/absolute/path/to/ggml-base.bin`. The build also honors `PTT_DIR`. Gradle checks the model SHA-256 and packages just that model and the JFK demo sample.
 
-(PS: Do not move this android project folder individually to other folders, because this android project folder depends on the files of the whole project.)
+```sh
+./gradlew -Pandroid.injected.build.abi=arm64-v8a -Pandroid.injected.testOnly=false \
+  :app:assembleRelease :app:testDebugUnitTest
+```
+
+This project's release variant uses the local debug signing key for device testing. See [Base tuning and recovery](bench/BASE.md) for the Note measurements still needed before adopting defaults.
 
 ## Floating push to talk
 
 On Android 13 or newer, turn on **Floating push to talk** in Whisper and enable **Whisper push to talk** in Android Accessibility. Focus a text field, hold **Hold to talk**, and release to insert the transcript at the cursor. Your regular keyboard stays active.
+
+The mic keeps confirmed text in memory until you release it. If decoding stalls during a hold, the mic stops listening and asks you to release. A short timeout offers a retry. A longer hold can insert the completed beginning once and warn that the ending is missing. Changing fields or moving the cursor cancels the whole hold. A successful transcript keeps repeated words.
 
 For diagnostics, reproduce the issue and collect the setup, microphone, decode, and insertion events with:
 
@@ -25,6 +25,6 @@ For diagnostics, reproduce the issue and collect the setup, microphone, decode, 
 adb logcat -v threadtime -s WhisperPushToTalk WhisperAudio
 ```
 
-Match a hold, its frame counts, and its release-to-insert time using the `capture` number. These tags log session metadata and timings. Speech and transcript text stay out of those logs.
+Match a hold, its frame counts, and its release-to-commit-request and release-to-ready times using the `capture` number. These tags log session metadata and timings. Speech and transcript text stay out of those logs.
 
 <img width="300" alt="image" src="https://user-images.githubusercontent.com/1670775/221613663-a17bf770-27ef-45ab-9a46-a5f99ba65d2a.jpg">

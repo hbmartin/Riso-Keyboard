@@ -11,9 +11,11 @@ from collections import defaultdict
 
 from corpus import PATHS, ROOT, RATE, TARGET
 
-CONFIG = ("stage", "model", "policy", "rms", "prompt_id", "path")
+CONFIG = ("stage", "model", "policy", "rms", "prompt_id", "path",
+          "previews", "no_fallback", "release_timeout_ms", "segment_timeout_ms")
 TIMES = ("decode_ms", "rtf", "release_to_transcript_ms", "release_to_editor_ms",
-         "press_to_draft_applied_ms", "busy_after_release_ms")
+         "press_to_draft_applied_ms", "busy_after_release_ms", "release_to_request_ms",
+         "release_to_ready_ms", "abort_latency_ms", "max_call_ms")
 ANNOTATIONS = ("edit_or_retry", "meaning_error", "unnoticed", "clipped", "background_words",
                "duplicate", "lost_ending", "stale_commit", "missed_terms", "notes")
 EMAIL = ("id", "stage", "path", "case", "bucket", "target_s", "actual_s", "setup", "script",
@@ -27,9 +29,16 @@ def tokens(text):
 
 
 def repeats(words):
-    """Count the first sequence of repeated phrases, ignoring case and punctuation."""
-    repeated = re.search(r"\b((?:\S+ ){4,32}?)\1+", " ".join(words) + " ")
-    return len(repeated[0]) // len(repeated[1]) if repeated else 0
+    """Use the same observational thresholds as the Android segment policy."""
+    longest = 0
+    for width in range(1, min(32, len(words)//2) + 1):
+        matching = 0
+        for i in range(width, len(words)):
+            matching = matching + 1 if words[i] == words[i-width] else 0
+            copies = 1 + matching // width
+            if copies >= (4 if width < 4 else 2):
+                longest = max(longest, copies)
+    return longest
 
 
 def distance(a, b):
@@ -125,7 +134,19 @@ def collect(root, *, save=True, selected=None):
                        prompt_id=hashlib.sha256(payload.encode()).hexdigest()[:10] if payload else "off",
                        failed=failed, silent=int(not ref), call_count=len(event.get("calls", [])),
                        first=trial["repeat"] == 1, audio_s=trial["samples"]/RATE)
+            row.update(previews=trial.get("previews", True), no_fallback=trial.get("no_fallback", False),
+                       release_timeout_ms=trial.get("release_timeout_ms", 0),
+                       segment_timeout_ms=trial.get("segment_timeout_ms", 0))
             row.update({k: v for k, v in event.items() if k != "calls"})
+            calls = event.get("calls", [])
+            durations = [c["end_ms"] - c["start_ms"] for c in calls if c.get("kind") != "preview"]
+            if durations:
+                row["max_call_ms"] = max(durations)
+            if calls and all("attempts" in c for c in calls):
+                row["attempts_native"] = sum(c["attempts"] for c in calls)
+                row["fallbacks"] = sum(c["fallbacks"] for c in calls)
+            row["timed_out"] = int(event.get("timed_out", False))
+            row["partial"] = int(event.get("outcome") == "INTERRUPTED")
             if not failed:
                 row["rtf"] = row["decode_ms"] / (1000 * row["audio_s"])
                 if ref:
@@ -142,6 +163,8 @@ def collect(root, *, save=True, selected=None):
                                       **{k: "" for k in ANNOTATIONS})
                     old = annotations.get(key, {})
                     row.update({k: old.get(k, "") for k in ANNOTATIONS if k not in ("notes", "missed_terms")})
+            # Keep empty and truncated results in WER even though decoding failed.
+            row["failed"] = int(failed or row["timed_out"] or row["partial"])
             row["_text"] = text
             rows.append(row)
     for series in groups(rows, (*CONFIG, "clip")).values():
@@ -175,12 +198,15 @@ def collect(root, *, save=True, selected=None):
 
 def summary(rows):
     good = [r for r in rows if not r["failed"]]
-    first = [r for r in good if r["first"]]
+    first = [r for r in rows if r["first"] and (not r["failed"] or r.get("timed_out") or r.get("partial"))]
     spoken = [r for r in first if not r["silent"]]
     silent = [r for r in first if r["silent"]]
     errors = sum(r["word_errors"] for r in spoken)
     words = sum(r["words"] for r in spoken)
     out = dict(unique=len({r["clip"] for r in rows}), attempts=len(rows), failed=len(rows)-len(good),
+               timeouts=sum(r.get("timed_out", 0) for r in rows),
+               partials=sum(r.get("partial", 0) for r in rows),
+               repetitions=sum(r.get("consecutive_repeats", 0) > 1 for r in first),
                word_errors=errors, words=words, wer_pct=round(100*errors/words, 2) if words else "",
                false_text=flag_counts(silent, "false_text"), missed=flag_counts(spoken, "missed"),
                changed=flag_counts(good, "changed"), intrusion=flag_counts(first, "intrusion"),
@@ -190,7 +216,8 @@ def summary(rows):
     for flag in ANNOTATIONS[:-2]:
         out[flag] = flag_counts(spoken if flag in ("edit_or_retry", "meaning_error") else first, flag)
     for name in TIMES:
-        out.update({name+"_"+k: v for k, v in stats(r.get(name) for r in good).items()})
+        samples = rows if name in ("abort_latency_ms", "release_to_ready_ms") else good
+        out.update({name+"_"+k: v for k, v in stats(r.get(name) for r in samples).items()})
     return out
 
 
@@ -199,7 +226,7 @@ def public_models(rows):
     results = []
     for (model,), attempts in sorted(groups((r for r in rows if r["stage"] == "A"), ("model",)).items()):
         good = [r for r in attempts if not r["failed"]]
-        first = [r for r in good if r["first"]]
+        first = [r for r in attempts if r["first"] and (not r["failed"] or r.get("timed_out") or r.get("partial"))]
         buckets = groups(first, ("bucket",))
         rates = []
         for i in range(1, 7):
@@ -244,7 +271,9 @@ def model_table(models):
         lines.append(f"| {m['model']} | {m['attempts']}/72 | {m['failed']} | {m['scored']}/24 | "
                      f"{show('equal_duration_wer_pct', '%')} | {show('pooled_wer_pct', '%')} | "
                      f"{show('decode_median_ms', 's')} | {show('decode_p95_ms', 's')} |")
-    if len(models) < 3 or any(m["attempts"] < 72 or m["failed"] for m in models):
+    if len(models) == 1 and models[0]["attempts"] == 72:
+        lines.extend(["", "Single-model regression. All 72 attempts are recorded."])
+    elif len(models) < 3 or any(m["attempts"] < 72 or m["failed"] for m in models):
         lines.extend(["", "Partial comparison. Check coverage and failures against the 216 planned attempts."])
     return lines + [""]
 
@@ -254,7 +283,8 @@ def paired(rows):
     keys = (*CONFIG, "clip", "repeat")
     index = {tuple(r[k] for k in keys): r for r in rows}
     for row in rows:
-        field, value = {"C": ("policy", "LIVE"), "diagnostic": ("policy", "LIVE"), "D": ("rms", 128),
+        field, value = {"timing": ("policy", "LIVE"), "stalls": ("no_fallback", False),
+                        "C": ("policy", "LIVE"), "diagnostic": ("policy", "LIVE"), "D": ("rms", 128),
                         "E": ("prompt_id", "off"), "F": ("path", "floating")}.get(
                             row["stage"], ("model", "base"))
         if row[field] == value:
@@ -314,12 +344,39 @@ def score_email(root):
     return scored
 
 
+def deadlines(rows):
+    """Counterfactual exposure only. Do not treat time saved as corrected dictation."""
+    eligible = [r for r in rows if not r["failed"] and not r["silent"] and not r["previews"]
+                and not r["release_timeout_ms"] and not r["segment_timeout_ms"]]
+    for config, trials in groups(eligible, (*CONFIG, "bucket")).items():
+        for kind, metric, limits in [("release", "release_to_transcript_ms", (2000, 3000, 5000)),
+                                     ("segment", "max_call_ms", (2000, 3000, 5000, 10000))]:
+            baseline = [r for r in trials if metric in r and (kind != "release" or r["bucket"] <= 2)]
+            if not baseline:
+                continue
+            for limit in limits:
+                hits = [r for r in baseline if r[metric] >= limit]
+                yield dict(zip((*CONFIG, "bucket"), config)) | dict(
+                    clock=kind, limit_ms=limit, attempts=len(baseline), cut_off=len(hits),
+                    exact_lost=sum(r["word_errors"] == 0 for r in hits),
+                    repeats_cut_off=sum(r["consecutive_repeats"] > 1 for r in hits),
+                    affected_ids=" ".join(r["id"] for r in hits))
+
+
 def report(root):
     rows, incomplete = collect(root)
     models = public_models(rows)
     write(root / "public-models.csv", models)
     manual = score_email(root)
     write(root / "trials.csv", rows)
+    write(root / "deadlines.csv", list(deadlines(rows)))
+    email_summary = []
+    for (path,), entries in groups([r for r in manual if r["stage"] == "H"], ("path",)).items():
+        item = {"path": path}
+        for metric in ("release_to_visible_ms", "release_to_ready_ms"):
+            item.update({metric + "_" + k: v for k, v in stats(r.get(metric) for r in entries).items()})
+        email_summary.append(item)
+    write(root / "email_summary.csv", email_summary)
     write(root / "pairs.csv", paired(rows))
     by_group = []
     for fields in [(*CONFIG, "bucket"), (*CONFIG, "bucket", "condition")]:
@@ -331,7 +388,7 @@ def report(root):
              "The editor column requires a confirmed insertion with composition finished. "
              "A dash means unmeasured. WER uses first-pass words only. "
              "With fewer than 20 observations, the nearest-rank p95 equals the maximum.", "",
-             "| Test / model / policy / RMS / prompt / path | Group | Attempts | Failed | Decode median ms | "
+             "| Test / model / policy / RMS / prompt / path / previews / fallback off / release ms / segment ms | Group | Attempts | Failed | Decode median ms | "
              "WER | Release to transcript ms | Release to editor ms | Edits | Meaning errors |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for config, trials in sorted(groups(rows, CONFIG).items()):
@@ -348,7 +405,8 @@ def report(root):
                   "0/0 means no reviewed attempts. No weighted score or default was selected.", "",
                   "## Review", ""])
     for file, label in [("review", "Blinded review"), ("public-models", "Public model comparison"),
-                        ("trials", "Individual results"),
+                        ("trials", "Individual results"), ("deadlines", "Projected cutoff tradeoffs"),
+                        ("email_summary", "Visible email timing summary"),
                         ("pairs", "Paired differences"), ("groups", "Group details"),
                         ("startups", "Startup measurements"), ("recurring", "Recurring terms"),
                         ("email", "Live worksheet"), ("email_results", "Live timings")]:
@@ -363,6 +421,24 @@ def report(root):
             title.append(f"- {r['clip']} · {r['model']} · {r['consecutive_repeats']} consecutive "
                          f"copies · review key `{r['key']}`")
     title.extend(["", "### Coverage and limitations", ""])
+    if any(r.get("timed_out") for r in rows):
+        title.append("- Timeouts count as failed attempts. WER includes missing words. "
+                     "Recovery timings include the interrupted attempts.")
+    if any(r["stage"] == "stalls" for r in rows):
+        title.append("- Matched accelerated calls with normal fallback and single-temperature greedy decoding. "
+                     "Review the words alongside speed and fallback counts.")
+    if any(r["id"].startswith("recovery-") for r in rows):
+        title.extend(["", "### Release deadline checks", "",
+                      "| Deadline ms | Clip | Outcome | Commits | Editor correct | Ready ms |",
+                      "|---:|---|---|---:|---|---:|"])
+        for r in rows:
+            if r["id"].startswith("recovery-"):
+                ms = r.get("release_to_ready_ms")
+                title.append(f"| {r['release_timeout_ms']} | {r['clip']} | {r.get('outcome', 'FAILED')} | "
+                             f"{r.get('commits', '—')} | {r.get('editor_matches', '—')} | "
+                             f"{round(ms) if ms is not None else '—'} |")
+        title.extend(["", "A timeout on public-1-2 must leave the field unchanged. "
+                      "The following public-1-1 must insert once on the same context.", ""])
     if any(r["id"].startswith("editor-smoke-") for r in rows):
         title.append("- Unscored public clips in a local Android EditText. The floating control uses "
                      "the two-second gate. No accessibility IPC, physical button, microphone or e-ink timing.")
@@ -381,7 +457,7 @@ def report(root):
     if pauses:
         title.append(f"- {len(pauses)} thermal pauses took {sum(pauses) / 1000:.1f} s outside trial timings.")
     if any(r["failed"] for r in rows):
-        title.append("- See failed attempts in trials.csv. They are excluded from successful timing distributions.")
+        title.append("- See failed attempts in trials.csv. They are excluded from successful transcription timing distributions.")
     g = [json.loads(line) for f in (root / "G").glob("*.jsonl") for line in f.read_text().splitlines()]
     if g:
         title.append(f"- Editor interruption checks passed {sum(r['ok'] for r in g)}/{len(g)} including reruns.")

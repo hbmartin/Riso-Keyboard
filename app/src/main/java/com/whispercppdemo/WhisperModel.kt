@@ -26,7 +26,7 @@ internal object WhisperModel {
                 return@withContext Loaded(file.name, WhisperContext.createContextFromFile(file.path))
                     .also { loaded = it }
             }
-            val name = checkNotNull(assets.list("models")?.firstOrNull()) { "No Whisper model was bundled" }
+            val name = "ggml-base.bin"
             Loaded(name, WhisperContext.createContextFromAsset(assets, "models/$name"))
                 .also { loaded = it }
         }

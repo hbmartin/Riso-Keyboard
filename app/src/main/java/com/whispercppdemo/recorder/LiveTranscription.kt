@@ -1,6 +1,7 @@
 package com.whispercppdemo.recorder
 
 import android.util.Log
+import com.whispercpp.whisper.DecodeTimeout
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
@@ -21,15 +22,29 @@ internal enum class HoldPolicy(val startSamples: Int) {
 internal data class HoldSettings(
     val policy: HoldPolicy = HoldPolicy.LIVE,
     val silenceRms: Int = 128,
-    val prompt: String? = null
+    val prompt: String? = null,
+    val releaseTimeoutMs: Long = 0,
+    val segmentTimeoutMs: Long = 0,
+    val noFallback: Boolean = false,
+    val previews: Boolean = true
 ) {
-    init { require(silenceRms in 1..32767) }
+    init {
+        require(silenceRms in 1..32767)
+        require(releaseTimeoutMs in 0L..60_000 && segmentTimeoutMs in 0L..60_000)
+    }
+
+    companion object {
+        // Provisional limits for the Note trial. Allow the 9.46 s segment seen in
+        // public-6-4 to finish. A short release still shortens an active deadline.
+        val floating = HoldSettings(releaseTimeoutMs = 5000, segmentTimeoutMs = 10000, previews = false)
+    }
 }
 
 internal interface StreamObserver {
     fun consumed(samples: Int)
     fun discarded(samples: Int)
     fun decoding(kind: String, samples: Int)
+    fun repetition() {}
 }
 
 internal suspend fun Recorder.transcribeLive(
@@ -83,7 +98,8 @@ internal class HoldStream(
     private val decode: suspend (FloatArray, (String) -> Unit) -> String,
     private val onTranscript: (String) -> Unit,
     private val captureId: Int? = null,
-    private val observer: StreamObserver? = null
+    private val observer: StreamObserver? = null,
+    private val policy: TranscriptPolicy = ObserveRepetitions
 ) {
     private val audio = AudioWindow(settings.silenceRms, observer)
     private val confirmed = StringBuilder()
@@ -101,7 +117,11 @@ internal class HoldStream(
         if (captureId != null) {
             Log.d(AUDIO_LOG_TAG, "capture=$captureId decode=$currentPass start kind=$kind samples=${samples.size}")
         }
-        val text = decode(samples) { onTranscript(confirmed.toString() + it) }.trim()
+        val text = try {
+            decode(samples) { onTranscript(confirmed.toString() + it) }.trim()
+        } catch (_: DecodeTimeout) {
+            throw HoldInterrupted(confirmed.toString().trimEnd(), timedOut = true)
+        }
         currentCoroutineContext().ensureActive()
         if (captureId != null) {
             val elapsed = (System.nanoTime() - startedAt) / 1_000_000
@@ -131,13 +151,21 @@ internal class HoldStream(
                 boundary == audio.size && settings.policy != HoldPolicy.LIVE) {
                 lastPreview
             } else decodeWindow(audio.samples(boundary), if (finishing) "final" else "segment")
-            if (text.isNotEmpty()) confirmed.appendLine(text)
+            if (text.isNotEmpty()) {
+                val verdict = policy.inspect(text)
+                if (verdict.repeated) {
+                    observer?.repetition()
+                    if (captureId != null) Log.d(AUDIO_LOG_TAG, "capture=$captureId repetition_detected")
+                }
+                if (!verdict.accept) throw HoldInterrupted(confirmed.toString().trimEnd(), timedOut = false)
+                confirmed.appendLine(text)
+            }
             audio.discard(boundary)
             lastPreviewAt = 0
             onTranscript(confirmed.toString())
             audio.trimLeadingSilence()
         }
-        if (allowPreview && audio.sampleCount >= FIRST_PREVIEW_SAMPLES &&
+        if (settings.previews && allowPreview && audio.sampleCount >= FIRST_PREVIEW_SAMPLES &&
             (lastPreviewAt == 0 || audio.sampleCount - lastPreviewAt >= PREVIEW_STEP_SAMPLES)
         ) {
             val text = decodeWindow(audio.samples(), "preview")

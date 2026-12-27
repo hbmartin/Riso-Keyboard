@@ -69,7 +69,7 @@ internal class EditorProbe : AutoCloseable {
         val matches = screen == "A $text Z" && !composing
         val confirmed = SystemClock.elapsedRealtimeNanos()
         result.put("commit_accepted", accepted).put("editor_matches", matches)
-            .put("release_to_request_ms", (request - released) / 1e6)
+        if (text.isNotEmpty()) result.put("release_to_request_ms", (request - released) / 1e6)
         if (accepted && matches) result.put("release_to_editor_ms", (confirmed - released) / 1e6)
         if (firstDraft != 0L) result.put("press_to_draft_applied_ms", (firstDraft - pressed) / 1e6)
         result.put("selection", field.selectionStart).put("composing", composing)

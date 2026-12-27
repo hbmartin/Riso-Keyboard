@@ -5,6 +5,9 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.os.Process
 import androidx.test.platform.app.InstrumentationRegistry
+import com.whispercpp.whisper.DecodeControl
+import com.whispercpp.whisper.DecodeTimeout
+import com.whispercpp.whisper.DecodeTrace
 import com.whispercpp.whisper.WhisperContext
 import com.whispercpp.whisper.WhisperCpuConfig
 import com.whispercppdemo.recorder.*
@@ -156,8 +159,10 @@ private class Replay(
     private val trial: JSONObject,
     private val probe: EditorProbe?
 ) : StreamObserver {
-    private val settings = HoldSettings(HoldPolicy.valueOf(trial.getString("policy")),
-        trial.getInt("rms"), trial.optString("prompt").ifBlank { null })
+    private val settings = trial.holdConfig()
+    private val control = DecodeControl()
+    private val short = trial.getInt("samples") < 5 * SAMPLE_RATE
+    private var repetitionCount = 0
     private val calls = JSONArray()
     private val consumed = AtomicInteger()
     private val discarded = AtomicInteger()
@@ -176,18 +181,26 @@ private class Replay(
 
     override fun consumed(samples: Int) { consumed.addAndGet(samples) }
     override fun discarded(samples: Int) { discarded.addAndGet(samples) }
+    override fun repetition() { repetitionCount++ }
     override fun decoding(kind: String, samples: Int) { this.kind = kind }
 
     private suspend fun decode(samples: FloatArray, @Suppress("UNUSED_PARAMETER") ignored: (String) -> Unit): String {
         val before = now()
-        val result = model.transcribeWithPrompt(samples, false, true, settings.prompt)
-        val after = now()
-        decodeTime += after - before
-        if (release in (before + 1)..after) busy = after - release
-        calls.put(JSONObject().put("kind", kind).put("samples", samples.size)
-            .put("prompted", settings.prompt != null)
-            .put("start_ms", millis(before - start)).put("end_ms", millis(after - start)))
-        return result
+        val call = JSONObject().put("kind", kind).put("samples", samples.size)
+            .put("prompted", settings.prompt != null).put("start_ms", millis(before - start))
+        try {
+            return model.decodeHold(samples, settings.prompt, control,
+                settings.segmentTimeoutMs, settings.noFallback) { trace ->
+                call.put("attempts", trace.attempts).put("fallbacks", trace.fallbacks)
+                    .put("status", trace.status)
+                trace.abortLatencyMs?.let { metrics.put("abort_latency_ms", it) }
+            }
+        } finally {
+            val after = now()
+            decodeTime += after - before
+            if (release in (before + 1)..after) busy = after - release
+            calls.put(call.put("end_ms", millis(after - start)))
+        }
     }
 
     private fun draft(text: String) {
@@ -205,15 +218,33 @@ private class Replay(
         probe?.press(trial.getString("path"))
         start = now()
         try {
-            val result = if (paced) pacedReplay(data) else {
-                val stream = HoldStream(settings, ::decode, ::draft, observer = this)
-                for (offset in data.indices step FRAME_SAMPLES) {
-                    val end = minOf(data.size, offset + FRAME_SAMPLES)
-                    stream.feed(data.copyOfRange(offset, end), released = end == data.size)
+            val result = try {
+                val text = if (paced) pacedReplay(data) else {
+                    val stream = HoldStream(settings, ::decode, ::draft, observer = this)
+                    for (offset in data.indices step FRAME_SAMPLES) {
+                        val end = minOf(data.size, offset + FRAME_SAMPLES)
+                        stream.feed(data.copyOfRange(offset, end), released = end == data.size)
+                    }
+                    stream.finish()
                 }
-                stream.finish()
+                HoldResult(HoldOutcome.COMPLETED, text)
+            } catch (stop: HoldInterrupted) {
+                metrics.put("timed_out", stop.timedOut).put("stopped_before_release", paced && release == 0L)
+                HoldSession.recover(stop, short)
             }
             val end = now()
+            metrics.put("outcome", result.outcome.name).put("previews", settings.previews)
+                .put("no_fallback", settings.noFallback).put("repeated_segments", repetitionCount)
+            if (paced && release == 0L) {
+                // Capture stopped on an interruption. Wait for the scripted finger-up
+                // without feeding more audio. There was no successful transcript time.
+                val remaining = start + data.size.toLong() * 1_000_000_000 / SAMPLE_RATE - now()
+                if (remaining > 0) delay((remaining + 999999) / 1000000)
+                release = now()
+                pendingAtRelease = data.size - consumed.get()
+                unconfirmedAtRelease = data.size - discarded.get()
+                probe?.release(release)
+            }
             if (paced) {
                 metrics.put("release_ms", millis(release - start))
                     .put("unconfirmed_samples_at_release", unconfirmedAtRelease)
@@ -221,12 +252,15 @@ private class Replay(
                     .put("busy_after_release_ms", millis(busy))
                     .put("first_frame_ms", millis(firstFrame - start))
                     .put("last_frame_ms", millis(lastFrame - start))
-                    .put("release_to_transcript_ms", millis(end - release))
+                if (result.outcome == HoldOutcome.COMPLETED) {
+                    metrics.put("release_to_transcript_ms", millis(end - release))
+                }
             } else {
                 metrics.remove("first_draft_ms")
             }
-            val finalText = result.asPhrase()
+            val finalText = result.text.asPhrase()
             probe?.finish(finalText, metrics)
+            if (paced) metrics.put("release_to_ready_ms", millis(now() - release))
             return finalText
         } finally {
             metrics.put("calls", calls).put("decode_ms", millis(decodeTime))
@@ -252,6 +286,9 @@ private class Replay(
                         pendingAtRelease = pending
                         unconfirmedAtRelease = end - discarded.get()
                         release = now()
+                        if (short && settings.releaseTimeoutMs > 0) {
+                            control.limitAt(System.nanoTime() + settings.releaseTimeoutMs * 1_000_000)
+                        }
                         probe?.release(release)
                     }
                     peak = maxOf(peak, (pending + FRAME_SAMPLES - 1) / FRAME_SAMPLES)
@@ -263,5 +300,88 @@ private class Replay(
         }
         transcribeLiveFrames(channel, ::decode, ::draft, settings = settings,
             released = { release != 0L }, observer = this@Replay)
+    }
+}
+
+/** Uses the base and JFK fixtures provisioned by a base smoke run. */
+class NativeRecoveryTest {
+    @Test fun stoppedCaptureWaitsForReleaseInEditor() = runBlocking {
+        EditorProbe().use { probe ->
+            for (cancel in listOf(false, true)) {
+                probe.press("floating")
+                val hold = HoldSession(HoldSettings.floating, 0L)
+                val stopped = CompletableDeferred<Unit>()
+                val pending = async {
+                    hold.resolve({ stopped.complete(Unit) }) {
+                        var first = true
+                        val stream = HoldStream(hold.settings, { _, _ ->
+                            if (!first) throw DecodeTimeout()
+                            first = false
+                            "First"
+                        }, {})
+                        repeat(160) { stream.feed(ShortArray(FRAME_SAMPLES) { 1000 }) }
+                        error("Second window should time out")
+                    }
+                }
+                withTimeout(3000) { stopped.await() }
+                check(!pending.isCompleted && hold.interrupted)
+                if (cancel) hold.cancel()
+                probe.release(now())
+                hold.release(16_000_000_000L)
+                val result = pending.await()
+                val text = if (hold.claim(result, true)) result.text else ""
+                check(text == if (cancel) "" else "First")
+                val metrics = JSONObject()
+                probe.finish(text, metrics)
+                check(metrics.getBoolean("editor_matches") && metrics.getBoolean("ready"))
+                check(metrics.getInt("commits") == if (cancel) 0 else 1)
+                check(!hold.claim(result, true))
+            }
+        }
+    }
+
+
+    @Test fun abortAndReuseWarmContext() = runBlocking {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        check(app.packageName == "com.whispercppdemo.pttlab")
+        val root = File(app.filesDir, "ptt")
+        val model = File(root, "base.bin")
+        check(model.hash() == "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe")
+        val pcm = File(root, "jfk.pcm").pcm()
+        val audio = FloatArray(pcm.size) { pcm[it] / 32768f }
+        val context = WhisperContext.createContextFromFile(model.path)
+        try {
+            suspend fun checkReady() {
+                val text = context.decodeHold(audio, null, DecodeControl(), 0, false) {
+                    check(it.status == "completed" && it.attempts > 0)
+                }
+                check("country" in text.lowercase())
+            }
+            checkReady()
+            for (cancel in listOf(true, false)) {
+                val control = DecodeControl()
+                val trace = CompletableDeferred<DecodeTrace>()
+                val decode = async(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        context.decodeHold(audio, null, control, 0, false) { trace.complete(it) }
+                        error("Unexpected successful decode after interruption")
+                    } catch (_: CancellationException) {
+                        check(cancel)
+                    } catch (_: DecodeTimeout) {
+                        check(!cancel)
+                    }
+                }
+                delay(50)
+                if (cancel) control.cancel() else control.limitAt(System.nanoTime())
+                decode.await()
+                val result = trace.await()
+                check(result.status == if (cancel) "cancelled" else "timed_out")
+                check(checkNotNull(result.abortLatencyMs) >= 0)
+                android.util.Log.d("WhisperRecovery", "status=${result.status} abort_latency_ms=${result.abortLatencyMs}")
+                checkReady()
+            }
+        } finally {
+            context.release()
+        }
     }
 }

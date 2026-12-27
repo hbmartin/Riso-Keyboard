@@ -74,3 +74,44 @@ dependencies {
     debugImplementation "androidx.compose.ui:ui-tooling:1.5.0"
     debugImplementation "androidx.compose.ui:ui-test-manifest:1.5.0"
 }
+
+// Only regular variants get the verified multilingual base model. The lab
+// continues to provision any of the historical models through app-private files.
+abstract class PrepareWhisperAssets extends DefaultTask {
+    @InputFile abstract RegularFileProperty getBaseModel()
+    @InputFile abstract RegularFileProperty getSample()
+    @InputFiles abstract ConfigurableFileCollection getOtherAssets()
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+
+    @TaskAction void prepare() {
+        def sha = java.security.MessageDigest.getInstance('SHA-256')
+        baseModel.get().asFile.eachByte(65536) { bytes, count -> sha.update(bytes, 0, count) }
+        if (sha.digest().encodeHex().toString() != '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe') {
+            throw new GradleException('Wrong ggml-base.bin SHA-256. Check -PwhisperBaseModel or PTT_DIR.')
+        }
+        project.sync {
+            from(baseModel) {
+                into 'models'
+                rename { 'ggml-base.bin' }
+            }
+            from(sample) { into 'samples' }
+            from(otherAssets)
+            into outputDirectory
+        }
+    }
+}
+
+android.sourceSets.main.assets.setSrcDirs([])
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    if (variant.buildType == 'debug' && project.hasProperty('pttBench')) return
+    def root = System.getenv('PTT_DIR') ?: rootProject.file('.ptt-lab')
+    def model = rootProject.file(findProperty('whisperBaseModel') ?: new File(root, 'models/ggml-base.bin'))
+    def prepareAssets = tasks.register("prepare${variant.name.capitalize()}WhisperAssets", PrepareWhisperAssets) {
+        baseModel.set(model)
+        sample.set(rootProject.file('../../samples/jfk.wav'))
+        otherAssets.from(fileTree('src/main/assets') {
+            exclude 'models/**', 'samples/jfk.wav'
+        })
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(prepareAssets) { it.outputDirectory }
+}
