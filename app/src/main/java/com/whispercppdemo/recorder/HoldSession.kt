@@ -35,8 +35,9 @@ internal class HoldSession(val settings: HoldSettings, private val pressedNs: Lo
     val control = DecodeControl()
     private val released = CompletableDeferred<Unit>()
     private var short = false
-    private var invalidated = false
     private var consumed = false
+    var invalidated = false
+        private set
     var releaseNs: Long? = null
         private set
     var interrupted = false

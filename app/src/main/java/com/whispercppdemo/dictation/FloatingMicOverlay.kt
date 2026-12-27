@@ -41,8 +41,9 @@ internal class FloatingMicOverlay(
         PixelFormat.TRANSLUCENT
     ).apply {
         title = "Whisper floating mic"
-        // Use display coordinates and account for the keyboard and system bars once below.
+        // Use display coordinates and account for the keyboard, system bars and cutout once below.
         setFitInsetsTypes(0)
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
     }
     private val shape = GradientDrawable().apply {
         cornerRadius = dp(26).toFloat()
@@ -87,6 +88,8 @@ internal class FloatingMicOverlay(
     private var top = 0
     private var height = 0
     private var origin = 0
+    // Follows an unfinished drag. Moving the window dispatches insets, which call position() mid-drag.
+    private var fraction = preferences.getFloat(FloatingMicSettings.POSITION, 0.5f)
 
     init {
         root.setOnApplyWindowInsetsListener { _, insets ->
@@ -107,7 +110,7 @@ internal class FloatingMicOverlay(
         root.layoutDirection = if (onLeft) View.LAYOUT_DIRECTION_LTR else View.LAYOUT_DIRECTION_RTL
         val gravity = Gravity.TOP or (if (onLeft) Gravity.LEFT else Gravity.RIGHT)
         val x = dp(8) + if (onLeft) insets.left else insets.right
-        val y = top + (height * preferences.getFloat(FloatingMicSettings.POSITION, 0.5f)).roundToInt()
+        val y = top + (height * fraction).roundToInt()
         if (params.gravity == gravity && params.y == y && params.x == x) return
         params.x = x
         params.gravity = gravity
@@ -119,13 +122,13 @@ internal class FloatingMicOverlay(
 
     fun move(delta: Float, save: Boolean) {
         params.y = (origin + delta.roundToInt()).coerceIn(top, top + height)
+        if (height > 0) fraction = (params.y - top).toFloat() / height
         windows.updateViewLayout(root, params)
-        if (save && height > 0) {
-            preferences.edit().putFloat(FloatingMicSettings.POSITION, (params.y - top).toFloat() / height).apply()
-        }
+        if (save) preferences.edit().putFloat(FloatingMicSettings.POSITION, fraction).apply()
     }
 
-    fun render(status: String, listening: Boolean, handsFree: Boolean, canUndo: Boolean) {
+    fun render(status: String, listening: Boolean, handsFree: Boolean, canUndo: Boolean, keepScreenOn: Boolean) {
+        root.keepScreenOn = keepScreenOn
         shape.setColor(if (listening) Color.BLACK else Color.WHITE)
         mic.setImageResource(if (listening) R.drawable.ic_floating_stop else R.drawable.ic_floating_mic)
         mic.contentDescription = context.getString(if (listening) R.string.mic_stop else R.string.push_to_talk_hold)
