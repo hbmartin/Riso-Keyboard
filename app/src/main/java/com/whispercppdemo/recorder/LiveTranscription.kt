@@ -26,7 +26,8 @@ internal data class HoldSettings(
     val releaseTimeoutMs: Long = 0,
     val segmentTimeoutMs: Long = 0,
     val noFallback: Boolean = false,
-    val previews: Boolean = true
+    val previews: Boolean = true,
+    val verbatim: Boolean = false
 ) {
     init {
         require(silenceRms in 1..32767)
@@ -36,7 +37,8 @@ internal data class HoldSettings(
     companion object {
         // Provisional limits for the Note trial. Allow the 9.46 s segment seen in
         // public-6-4 to finish. A short release still shortens an active deadline.
-        val floating = HoldSettings(releaseTimeoutMs = 5000, segmentTimeoutMs = 10000, previews = false)
+        val floating = HoldSettings(releaseTimeoutMs = 5000, segmentTimeoutMs = 10000,
+            previews = false, verbatim = true)
     }
 }
 
@@ -51,13 +53,15 @@ internal suspend fun Recorder.transcribeLive(
     decode: suspend (FloatArray, (String) -> Unit) -> String,
     onTranscript: (String) -> Unit,
     previewWhileRecording: Boolean = true,
-    settings: HoldSettings = HoldSettings()
+    settings: HoldSettings = HoldSettings(),
+    onCaptured: ((ShortArray) -> Unit)? = null
 ): String = coroutineScope {
     // Buffer up to 30 seconds while inference runs on Whisper's worker.
     val frames = Channel<ShortArray>(capacity = 300)
     launch {
         try {
             capture { frame ->
+                onCaptured?.invoke(frame)
                 check(frames.trySend(frame).isSuccess) { "Transcription could not keep up with the microphone" }
             }
         } finally {
@@ -109,6 +113,8 @@ internal class HoldStream(
     private var elapsed = 0
     private var live = settings.policy == HoldPolicy.LIVE
 
+    private fun confirmedText() = if (settings.verbatim) confirmed.toString() else confirmed.toString().trimEnd()
+
     private suspend fun decodeWindow(samples: FloatArray, kind: String): String {
         currentCoroutineContext().ensureActive()
         observer?.decoding(kind, samples.size)
@@ -118,16 +124,16 @@ internal class HoldStream(
             Log.d(AUDIO_LOG_TAG, "capture=$captureId decode=$currentPass start kind=$kind samples=${samples.size}")
         }
         val text = try {
-            decode(samples) { onTranscript(confirmed.toString() + it) }.trim()
+            decode(samples) { onTranscript(confirmed.toString() + it) }
         } catch (_: DecodeTimeout) {
-            throw HoldInterrupted(confirmed.toString().trimEnd(), timedOut = true)
+            throw HoldInterrupted(confirmedText(), timedOut = true)
         }
         currentCoroutineContext().ensureActive()
         if (captureId != null) {
             val elapsed = (System.nanoTime() - startedAt) / 1_000_000
             Log.d(AUDIO_LOG_TAG, "capture=$captureId decode=$currentPass done elapsed_ms=$elapsed chars=${text.length}")
         }
-        return text
+        return if (settings.verbatim) text else text.trim()
     }
 
     suspend fun feed(frame: ShortArray, allowPreview: Boolean = true, released: Boolean = false) {
@@ -157,8 +163,8 @@ internal class HoldStream(
                     observer?.repetition()
                     if (captureId != null) Log.d(AUDIO_LOG_TAG, "capture=$captureId repetition_detected")
                 }
-                if (!verdict.accept) throw HoldInterrupted(confirmed.toString().trimEnd(), timedOut = false)
-                confirmed.appendLine(text)
+                if (!verdict.accept) throw HoldInterrupted(confirmedText(), timedOut = false)
+                if (settings.verbatim) confirmed.append(text) else confirmed.appendLine(text)
             }
             audio.discard(boundary)
             lastPreviewAt = 0
@@ -179,14 +185,14 @@ internal class HoldStream(
         currentCoroutineContext().ensureActive()
         updateTranscript(finishing = true, allowPreview = false)
         if (captureId != null) Log.d(AUDIO_LOG_TAG, "capture=$captureId stream_finished decodes=$pass chars=${confirmed.length}")
-        return confirmed.toString().trimEnd()
+        return confirmedText()
     }
 }
 
 private class AudioWindow(silenceRms: Int, private val observer: StreamObserver?) {
     private val silencePower = silenceRms * silenceRms
     private inner class Frame(val samples: ShortArray) {
-        val power = samples.sumOf { it.toLong() * it } / samples.size
+        val power = samples.meanSquare()
         val quiet = power < silencePower
     }
 

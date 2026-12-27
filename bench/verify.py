@@ -73,6 +73,7 @@ def check_records(folder, block):
         interrupted = event.get("outcome") in ("INTERRUPTED", "TIMED_OUT")
         if any(name in trial for name in ("previews", "no_fallback", "release_timeout_ms", "segment_timeout_ms")):
             if (event.get("previews") != trial.get("previews", True)
+                    or event.get("verbatim", False) != trial.get("verbatim", False)
                     or event.get("no_fallback") != trial.get("no_fallback", False)
                     or event.get("outcome") not in ("INTERRUPTED", "TIMED_OUT", "COMPLETED")):
                 raise ValueError(f"{uid}: decoder configuration mismatch")

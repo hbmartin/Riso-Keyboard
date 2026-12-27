@@ -52,7 +52,7 @@ class ShortTest(unittest.TestCase):
             self.assertLessEqual(t["samples"], 60 * RATE)
             self.assertEqual((t["stage"], t["path"], t["model"], t["policy"], t["repeat"]),
                              ("F", "floating", "base", "LIVE", 1))
-            self.assertTrue(t["paced"])
+            self.assertTrue(t["paced"] and t["verbatim"])
             self.assertFalse(t["previews"] or t["prompt"] or t.get("no_fallback"))
             self.assertEqual((t["rms"], t["release_timeout_ms"], t["segment_timeout_ms"]),
                              (128, 5000, 10000))

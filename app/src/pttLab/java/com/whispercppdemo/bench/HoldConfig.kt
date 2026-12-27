@@ -11,5 +11,6 @@ internal fun JSONObject.holdConfig() = HoldSettings(
     releaseTimeoutMs = optLong("release_timeout_ms", 0),
     segmentTimeoutMs = optLong("segment_timeout_ms", 0),
     noFallback = optBoolean("no_fallback", false),
-    previews = optBoolean("previews", true)
+    previews = optBoolean("previews", true),
+    verbatim = optBoolean("verbatim", false)
 )

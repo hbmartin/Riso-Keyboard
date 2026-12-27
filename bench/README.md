@@ -97,6 +97,8 @@ python3 bench/run.py short --verify --run note-short
 
 The single shuffled block uses the [Note base settings](BASE.md) with LIVE, RMS 128, normal fallback, no previews or prompt, a 5 s release deadline for holds under 5 s and a 10 s limit per call. Each clip runs once in the floating path of the controlled Android editor (stage F), including quiet and empty holds. Check `.ptt-lab/runs/note-short/summary.md` for missed speech, false text and release-to-editor timing. Use `review.csv` to mark corrections and meaning changes. Visible insertion in email remains a separate live check.
 
+The short set preserves Whisper’s original spaces, punctuation and line breaks at insertion. Rebuild both lab APKs before running this profile. The historical comparison stages keep their original formatting. Test the floating gestures, Undo and hands-free silence limit separately with the regular app.
+
 ### Full recording set
 
 Open **PTT Lab recordings** on the Note. The [Phase 3 script](PHASE3.md) is built in. The recorder starts at the first unfinished slot and shows 24 home takes followed by six office takes. Use **Next** or the slot menu to move between them.
