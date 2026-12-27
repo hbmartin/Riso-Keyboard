@@ -16,6 +16,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 ROOT = Path(os.getenv("PTT_DIR", PROJECT / ".ptt-lab")).resolve()
 RATE = 16000
 TARGET = [1.5, 3.5, 10, 22, 45, 90]
+PATHS = ["floating", "background", "separate", "inline"]
 MODELS = {
     "base": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
     "base.en": "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",

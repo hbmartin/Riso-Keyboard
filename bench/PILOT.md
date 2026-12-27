@@ -2,7 +2,21 @@
 
 **Keep the three candidates in the comparison.** The small model inserted faster on both short clips. Only `base.en` chose the intended spelling of “dear.” A separate 10-second example exposed a repeatable problem when the small model decoded in chunks.
 
-These are preliminary checks using public English audiobook speech, Android 13 and six decoder threads. The 24-clip, three-pass benchmark and personal email trials remain open. The [run guide](README.md) explains how to reproduce the checks.
+These checks used public English audiobook speech, Android 13 and six decoder threads. The [run guide](README.md) explains how to reproduce them. Personal email trials remain open.
+
+## Stage A follow-up on the Note
+
+The saved `note-public-A` run passed offline verification for all 216 attempts, with no failed trials. Each model processed 24 clips three times with the live policy, RMS 128 and no prompt. Accuracy counts the first pass only. Timings cover all 72 warm replays per model.
+
+| Model | WER with equal duration weights | Pooled word edits | Pooled WER | Median decode | p95 decode |
+|---|---:|---:|---:|---:|---:|
+| `base` | 25.86% | 142 / 1,658 | 8.56% | 15.99 s | 94.46 s |
+| `base.en` | 21.56% | 195 / 1,658 | 11.76% | 16.98 s | 80.14 s |
+| `tiny.en-q5_1` | 48.81% | 612 / 1,658 | 36.91% | 10.90 s | 53.56 s |
+
+The shortest group contains just nine words. On one single-word clip, `base` added seven extra copies. This explains why `base.en` leads with equal duration weights even though `base` made fewer errors overall. The quantized model had the fastest median and the most word errors.
+
+These are accelerated decoder times. The run included two cooling stops, extra warmups and a USB interruption. Interpret small timing differences cautiously. The updated harness can check these original records without changing them using `python3 bench/run.py A --run note-public-A --verify`. The automatic cooldown and recovery changes came after this run.
 
 ## Two short clips in the controlled editor
 

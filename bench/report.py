@@ -9,8 +9,7 @@ import re
 import statistics
 from collections import defaultdict
 
-from corpus import ROOT, RATE, TARGET
-from run import PATHS
+from corpus import PATHS, ROOT, RATE, TARGET
 
 CONFIG = ("stage", "model", "policy", "rms", "prompt_id", "path")
 TIMES = ("decode_ms", "rtf", "release_to_transcript_ms", "release_to_editor_ms",
@@ -92,12 +91,14 @@ def term_counts(terms, ref, hyp):
     return spoken, correct, int(extra > 0)
 
 
-def collect(root):
+def collect(root, *, save=True, selected=None):
     rows, blind, incomplete, setups = [], {}, [], []
     review = root / "review.csv"
     annotations = {r["key"]: r for r in records(review)}
     for folder in sorted(root.glob("*/plan.json")):
         block = folder.parent
+        if selected is not None and block.name not in selected:
+            continue
         if (block / "attempts").exists():
             incomplete.append(block.name + " has archived partial attempts")
         if not (block / "complete").exists():
@@ -149,6 +150,8 @@ def collect(root):
             if first is not None and not r["first"] and not r["failed"]:
                 r["changed"] = int(first != r["_text"])
             del r["_text"]
+    if not save:
+        return rows, incomplete
     # Append only. Never overwrite a reviewer's entries, including edits to free text.
     new = sorted(set(blind) - annotations.keys())
     if new:
@@ -189,6 +192,61 @@ def summary(rows):
     for name in TIMES:
         out.update({name+"_"+k: v for k, v in stats(r.get(name) for r in good).items()})
     return out
+
+
+def public_models(rows):
+    """Compare Stage A only. Count accuracy once per clip and time every successful pass."""
+    results = []
+    for (model,), attempts in sorted(groups((r for r in rows if r["stage"] == "A"), ("model",)).items()):
+        good = [r for r in attempts if not r["failed"]]
+        first = [r for r in good if r["first"]]
+        buckets = groups(first, ("bucket",))
+        rates = []
+        for i in range(1, 7):
+            group = buckets[(i,)]
+            words = sum(r["words"] for r in group)
+            if words and len({r["clip"] for r in group}) == 4:
+                rates.append(sum(r["word_errors"] for r in group) / words)
+        totals = summary(attempts)
+        decode = sum(r["decode_ms"] for r in good)
+        audio = sum(r["audio_s"] for r in good)
+        results.append(dict(
+            model=model, attempts=len(attempts), failed=totals["failed"], scored=len(first),
+            equal_duration_wer_pct=round(100 * statistics.mean(rates), 2) if len(rates) == 6 else "",
+            pooled_wer_pct=totals["wer_pct"], word_errors=totals["word_errors"], words=totals["words"],
+            exact=sum(r["word_errors"] == 0 for r in first),
+            repeated_phrases=sum(r["consecutive_repeats"] > 1 for r in first),
+            changed=totals["changed"], decode_median_ms=totals["decode_ms_median"],
+            decode_p95_ms=totals["decode_ms_p95"], decode_max_ms=totals["decode_ms_max"],
+            decode_total_s=round(decode / 1000, 3), total_rtf=round(decode / (1000 * audio), 4) if audio else "",
+            cooldown_s=round(sum(r.get("cooldown_ms", 0) for r in attempts) / 1000, 1)
+            if all("cooldown_ms" in r for r in attempts) else ""))
+    return results
+
+
+def model_table(models):
+    if not models:
+        return []
+    lines = [
+        "## Public audio · Stage A", "",
+        "WER uses the first pass. Each duration counts equally in the first WER column. "
+        "Pooled WER counts every reference word equally. Decode times include all successful passes. "
+        "Accelerated replay cannot measure release-to-insertion latency.", "",
+        "| Model | Attempts | Failed | Scored clips | Equal duration WER | Pooled WER | Decode median | Decode p95 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for m in models:
+        def show(key, unit):
+            value = m[key]
+            if value == "":
+                return "—"
+            return f"{value/1000:.2f} s" if unit == "s" else f"{value:.2f}%"
+        lines.append(f"| {m['model']} | {m['attempts']}/72 | {m['failed']} | {m['scored']}/24 | "
+                     f"{show('equal_duration_wer_pct', '%')} | {show('pooled_wer_pct', '%')} | "
+                     f"{show('decode_median_ms', 's')} | {show('decode_p95_ms', 's')} |")
+    if len(models) < 3 or any(m["attempts"] < 72 or m["failed"] for m in models):
+        lines.extend(["", "Partial comparison. Check coverage and failures against the 216 planned attempts."])
+    return lines + [""]
 
 
 def paired(rows):
@@ -258,6 +316,8 @@ def score_email(root):
 
 def report(root):
     rows, incomplete = collect(root)
+    models = public_models(rows)
+    write(root / "public-models.csv", models)
     manual = score_email(root)
     write(root / "trials.csv", rows)
     write(root / "pairs.csv", paired(rows))
@@ -266,7 +326,7 @@ def report(root):
         for keys, samples in groups(rows, fields).items():
             by_group.append(dict(condition="all", **summary(samples)) | dict(zip(fields, keys)))
     write(root / "groups.csv", by_group)
-    title = ["# Whisper PTT · " + root.name, "",
+    title = ["# Whisper PTT · " + root.name, "", *model_table(models),
              "Each row below is one duration group. Decode time sums all calls per clip. "
              "The editor column requires a confirmed insertion with composition finished. "
              "A dash means unmeasured. WER uses first-pass words only. "
@@ -287,7 +347,8 @@ def report(root):
     title.extend(["", "Groups 1–6 cover <2, 2–<5, 5–<15, 15–<30, 30–60 and >60 seconds. "
                   "0/0 means no reviewed attempts. No weighted score or default was selected.", "",
                   "## Review", ""])
-    for file, label in [("review", "Blinded review"), ("trials", "Individual results"),
+    for file, label in [("review", "Blinded review"), ("public-models", "Public model comparison"),
+                        ("trials", "Individual results"),
                         ("pairs", "Paired differences"), ("groups", "Group details"),
                         ("startups", "Startup measurements"), ("recurring", "Recurring terms"),
                         ("email", "Live worksheet"), ("email_results", "Live timings")]:
@@ -316,6 +377,9 @@ def report(root):
         title.append("- Suspend time was unmeasured in this build. Inspect individual call outliers before comparing speed.")
     if any(r.get("sleep_ms", 0) > 1 for r in rows):
         title.append("- Possible device sleep during a trial. Check sleep_ms and retain the attempt.")
+    pauses = [r["cooldown_ms"] for r in rows if r.get("cooldown_ms", 0) > 0]
+    if pauses:
+        title.append(f"- {len(pauses)} thermal pauses took {sum(pauses) / 1000:.1f} s outside trial timings.")
     if any(r["failed"] for r in rows):
         title.append("- See failed attempts in trials.csv. They are excluded from successful timing distributions.")
     g = [json.loads(line) for f in (root / "G").glob("*.jsonl") for line in f.read_text().splitlines()]

@@ -24,9 +24,10 @@ export NOTE="YOUR_NOTE_SERIAL"
 ./gradlew -PpttBench -Pandroid.injected.build.abi=arm64-v8a \
   :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest
 python3 -m unittest discover -s bench -v
+# Skip corpus preparation if .ptt-lab/public.json and its cached files already exist.
 python3 bench/corpus.py public
+python3 bench/run.py A
 python3 bench/run.py S --serial "$NOTE" --install --run smoke
-python3 bench/report.py smoke
 ```
 
 The debug-only package is `com.whispercppdemo.pttlab`. It has its own model directory, lab keyboard, recording screen and floating mic settings. Normal builds retain the regular application ID. The runner checks the APK IDs before installing. No microphone, accessibility service or keyboard permission is needed for replay or the controlled editor.
@@ -37,12 +38,20 @@ The default working directory is the ignored `.ptt-lab/`. Set `PTT_DIR` to use a
 
 ## Run the public comparison
 
+With the lab APKs built and the existing samples cached, start a fresh comparison with one command. Use a new run name for a new build. This works directly after setup or without a separate smoke test.
+
 ```sh
-python3 bench/run.py pilot --serial "$NOTE" --run pilot
-python3 bench/run.py A --serial "$NOTE" --run study --blocks 1
-python3 bench/report.py study
-python3 bench/run.py A --serial "$NOTE" --run study
-python3 bench/report.py study
+python3 bench/run.py A --serial "$NOTE" --install --run study
+```
+
+The runner checks all local model and PCM hashes, sample counts, clip IDs, duration groups and source utterance reuse before installation. It reuses matching files on the device. Without `--serial`, `python3 bench/run.py A` checks the inputs and schedule offline. The optional `pilot` stage uses one clip per duration for each model.
+
+A compares `base`, `base.en` and `tiny.en-q5_1` over nine blocks of 24 clips. Each block starts a fresh process, checks an unscored JFK transcription and keeps the model loaded. The model order rotates across the three passes. The default seed is 1729. Each completed invocation writes `summary.md`, `public-models.csv` and the review files under `.ptt-lab/runs/study/`. For a shorter first session use `--blocks 1` and resume without that option. A partial report shows coverage. Speed numbers measure accelerated decoder work. Release timing requires a paced replay.
+
+To audit a finished run offline, use its original name, seed, and any model filter. Verification reads the original inputs and completed blocks, checks their plans, model identities, warmups, ordered trial IDs, audio consumption and decoder call timings, and prints the comparison. It leaves the run and reviewer entries untouched.
+
+```sh
+python3 bench/run.py A --run study --verify
 ```
 
 For a quick controlled editor check or to reproduce the repetition observed in the [Note pilot](PILOT.md), run these separate checks.
@@ -54,9 +63,14 @@ python3 bench/run.py diagnostic --clip public-3-1 --model tiny.en-q5_1 --serial 
 python3 bench/report.py repeat-check
 ```
 
-The pilot uses one clip per duration for each model. A runs all 216 trials. With no `--serial`, the runner validates the input and prints the schedule without using a device. Each block launches fresh instrumentation, verifies the model and audio hashes, checks the JFK warmup, then reuses that context. The three models rotate across passes. Keep the Note on the same power and display settings. Each block requests a partial wake lock for up to two hours. Keep the screen awake and unlocked during editor tests. Record interruptions, unusual heat, device settings and cooldowns with the run.
+### Interruptions and cooling
 
-Rerun the same command to skip completed blocks. Use `--blocks 1` to stop after the next block and `--cooldown 60` to increase the gap between blocks. Do not run competing commands on the same device. Partial host files are archived under the block's `attempts/` before retry. If USB disconnects, copy any remaining `files/ptt/{events.jsonl,outputs.jsonl,setup.json}` via `adb -s "$NOTE" shell run-as com.whispercppdemo.pttlab cat ...` before restarting. Only complete blocks enter the scored tables. Failed trials in a completed block stay in the denominator. A changed device, APK, seed or existing block plan requires a new run name.
+Keep power and display settings consistent. Each block requests a partial wake lock for up to two hours. Keep the screen awake and unlocked for editor tests. Avoid competing commands on the same device.
+
+- On Android 10 or later, the lab pauses before a trial if thermal status reaches moderate or higher. It rechecks every 15 seconds and stops the block after 15 minutes of persistent heat. Cooldown is logged outside trial timings. Use `--cooldown 60` to raise the gap between blocks from 10 to 60 seconds.
+- If ADB drops during instrumentation or result transfer, the runner waits up to 120 seconds for the same serial. It waits for running instrumentation and retrieves the finished records if the attempt ID matches. If disconnected longer, reconnect and run `python3 bench/run.py A --serial "$NOTE" --run study` before launching another test. The device holds the latest block only.
+- On resume, the runner validates completed blocks, recovers matching finished work, and archives partial data under the block’s `attempts/` before retrying. Only complete blocks enter the report. Failed trials remain in the attempt count. A changed device, build, seed or block plan requires a fresh run name.
+- Use the new app and test APKs together for recovery. Offline verification needs the original manifest, cached inputs, matching schedule and logs with per-call prompt flags and sample counts. Older pilot logs and custom block names can still be read with `bench/report.py`.
 
 ## Collect the personal recordings
 
@@ -115,6 +129,7 @@ Open `.ptt-lab/runs/study/review.csv` before looking at the model labels. Score 
 
 | File in the run directory | Interpretation |
 |---|---|
+| `public-models.csv` | Stage A model totals, pooled WER, mean of the six group WERs, exact matches, repetitions, decode timing and thermal pauses. Equal-duration WER requires four successful first-pass clips per group. |
 | `summary.md`, `groups.csv` | Per-duration and per-condition medians, nearest-rank p95, maxima, failures, edits and error counts. Under 20 timings p95 equals the maximum. |
 | `trials.csv` | All attempts, separate first-pass and repeat flags, calls, queue depth, thermal state and missing results. |
 | `pairs.csv` | Candidate minus matched control on the same clip and pass. A/B use base, C uses LIVE, D uses 128, E uses prompt off, F uses floating. Check both improvements and regressions. |

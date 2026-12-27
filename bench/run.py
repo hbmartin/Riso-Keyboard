@@ -5,15 +5,17 @@ import json
 import os
 import random
 import re
+import secrets
 import subprocess
 import time
 from pathlib import Path
 
-from corpus import MODELS, PROJECT, ROOT, digest
+from corpus import MODELS, PATHS, PROJECT, ROOT, digest
+from report import collect, model_table, public_models, report
+from verify import JFK_PCM, check_inputs, check_records, check_run
 
 PACKAGE = "com.whispercppdemo.pttlab"
 POLICIES = ["LIVE", "RELEASE", "AFTER_2S", "AFTER_5S"]
-PATHS = ["floating", "background", "separate", "inline"]
 SETS = dict(A="public", B="personal", C="personal", D="noise", E="vocabulary",
             F="personal", S="public", pilot="public", diagnostic="public", editor_smoke="public")
 EXPECTED = dict(A=216, B=270, C=288, D=486, E=144, F=96, S=6, pilot=18)
@@ -136,7 +138,26 @@ class Device:
             raise IOError(f"Incomplete transfer of {name}")
         self.sent.add((name, sha))
 
-    def install(self):
+    def status(self):
+        return self.private("cat", "files/ptt/status", "2>/dev/null", "||", "true").decode().split()
+
+    def wait_for_idle(self, out):
+        # ADB can disconnect while instrumentation continues in the lab process.
+        state = self.status()
+        if len(state) != 3 or state[0] != "running":
+            return
+        _, token, pid = state
+        own = any(f.read_text().strip() == token for f in out.glob("*/attempt"))
+        while pid in self.adb("shell", "pidof", PACKAGE, "||", "true").decode().split():
+            if not own:
+                raise RuntimeError("Another replay is running on this device")
+            print("Waiting for the interrupted replay to finish on device…", flush=True)
+            time.sleep(15)
+            if self.status() != state:
+                break
+
+    def install(self, expected=None):
+        apks = []
         for kind, apk in [("debug", "app-debug.apk"), ("androidTest/debug", "app-debug-androidTest.apk")]:
             for where in ("intermediates", "outputs"):
                 folder = PROJECT / "app/build" / where / "apk" / kind
@@ -144,42 +165,71 @@ class Device:
                     meta = json.loads((folder / "output-metadata.json").read_text())
                     if meta["applicationId"] != PACKAGE + (".test" if "Test" in kind else ""):
                         raise ValueError("Rebuild both APKs with -PpttBench")
-                    print(self.adb("install", "-r", "-t", folder / apk).decode().strip())
+                    if expected and digest(folder / apk) != expected[meta["applicationId"]]:
+                        raise ValueError("APK changed. Use a fresh --run name.")
+                    apks.append(folder / apk)
                     break
             else:
                 raise FileNotFoundError(apk)
+        for apk in apks:
+            print(self.adb("install", "-r", "-t", apk).decode().strip())
+
+    def pull_records(self, folder):
+        for name in ("setup.json", "outputs.jsonl", "events.jsonl"):
+            data = self.private("cat", "files/ptt/" + name, "2>/dev/null", "||", "true")
+            if data:
+                (folder / name).write_bytes(data)
+
+    def finish(self, block, folder):
+        failed = check_records(folder, block)
+        (folder / "complete").touch()
+        print(f"  {len(block['trials'])} attempts, {failed} failures", flush=True)
+
+    def recover(self, block, folder):
+        attempt = folder / "attempt"
+        if not attempt.exists():
+            return False
+        status = self.status()
+        if len(status) < 2 or status[1] != attempt.read_text().strip():
+            return False
+        self.pull_records(folder)
+        if status[0] != "done":
+            return False  # Archive the partial files before the next attempt.
+        self.finish(block, folder)
+        print(f"Recovered {folder.name} from the device", flush=True)
+        return True
 
     def run(self, block, folder):
         model = block["model"]
         self.private("mkdir", "-p", "files/ptt")
         self.send(model + ".bin", ROOT / "models" / f"ggml-{model}.bin", block["sha256"])
-        self.send("jfk.pcm", ROOT / "audio/jfk.pcm", digest(ROOT / "audio/jfk.pcm"))
+        self.send("jfk.pcm", ROOT / "audio/jfk.pcm", JFK_PCM)
         for trial in block["trials"]:
             name = trial["clip"] + ".pcm"
             self.send(name, ROOT / "audio" / name, trial["audio_sha256"])
         # Reference words never go into the decoder.
-        payload = dict(block, trials=[{k: v for k, v in t.items() if k != "reference"}
-                                      for t in block["trials"]])
+        token = secrets.token_hex(16)
+        (folder / "attempt").write_text(token)
+        trials = [{k: v for k, v in t.items() if k != "reference"} for t in block["trials"]]
+        payload = dict(block, attempt=token, trials=trials)
         self.private("tee", "files/ptt/block.json", ">/dev/null", input=json.dumps(payload).encode())
         self.private("rm", "-f", "files/ptt/events.jsonl", "files/ptt/outputs.jsonl", "files/ptt/setup.json")
-        result = self.adb("shell", "am", "instrument", "-w", "-e", "class",
-                          "com.whispercppdemo.bench.ReplayTest",
-                          PACKAGE + ".test/androidx.test.runner.AndroidJUnitRunner").decode()
-        (folder / "instrumentation.txt").write_text(result)
-        for name in ("setup.json", "outputs.jsonl", "events.jsonl"):
-            data = self.private("cat", "files/ptt/" + name, "2>/dev/null", "||", "true")
-            if data:
-                (folder / name).write_bytes(data)
+        try:
+            result = self.adb("shell", "am", "instrument", "-w", "-e", "class",
+                              "com.whispercppdemo.bench.ReplayTest",
+                              PACKAGE + ".test/androidx.test.runner.AndroidJUnitRunner").decode()
+            (folder / "instrumentation.txt").write_text(result)
+            self.pull_records(folder)
+        except subprocess.CalledProcessError:
+            print(f"ADB interrupted. Waiting up to 120 s for {self.serial} to reconnect…", flush=True)
+            self.adb("wait-for-device", timeout=120)
+            self.wait_for_idle(folder.parent)
+            if self.recover(block, folder):
+                return
+            raise
         if "OK (1 test)" not in result:
-            raise RuntimeError(result[-1800:])
-        ids = {t["id"] for t in block["trials"]}
-        for name in ("outputs.jsonl", "events.jsonl"):
-            rows = [json.loads(line) for line in (folder / name).read_text().splitlines()]
-            if len(rows) != len(ids) or {r["id"] for r in rows} != ids:
-                raise RuntimeError(f"Incomplete {name}")
-        (folder / "complete").touch()
-        failed = sum("error" in r or r.get("editor_matches") is False for r in rows)
-        print(f"  {len(ids)} attempts, {failed} failures", flush=True)
+            raise RuntimeError(result[-1800:] or "Instrumentation did not finish")
+        self.finish(block, folder)
 
 
 def main():
@@ -187,6 +237,8 @@ def main():
     parser.add_argument("stage", choices=SETS)
     parser.add_argument("--serial", help="ADB serial. Omit to only print the schedule.")
     parser.add_argument("--install", action="store_true")
+    parser.add_argument("--verify", action="store_true",
+                        help="Check a saved run against the schedule and inputs, without writing files")
     parser.add_argument("--run", help="Run directory name. Defaults to study for A through E.")
     parser.add_argument("--seed", default=1729, type=int)
     parser.add_argument("--model", choices=MODELS)
@@ -198,6 +250,10 @@ def main():
     parser.add_argument("--blocks", type=int, help="Stop after this many uncompleted blocks")
     parser.add_argument("--cooldown", type=int, default=10)
     args = parser.parse_args()
+    if args.verify and (args.serial or args.install or args.blocks is not None):
+        parser.error("--verify is offline. Omit --serial, --install and --blocks.")
+    if args.install and not args.serial:
+        parser.error("--install needs --serial")
     if not args.run:
         args.run = args.stage if args.stage in ("S", "pilot", "editor_smoke", "diagnostic") else "study"
     if not re.fullmatch("[a-zA-Z0-9_-]+", args.run):
@@ -227,14 +283,27 @@ def main():
         blocks = schedule(args.stage, clips, args.seed, models,
                           read_prompt(args.prompt), args.policy, args.rms, args.interface)
     print(f"{len(blocks)} blocks, {sum(len(b['trials']) for b in blocks)} trials", flush=True)
+    check_inputs(clips, models, public=SETS[args.stage] == "public")
+    out = ROOT / "runs" / args.run
+    if args.verify:
+        check_run(out, blocks, args.seed)
+        if args.stage == "A":
+            rows, notes = collect(out, save=False, selected={b["block"] for b in blocks})
+            print("\n".join(model_table(public_models(rows)) + notes))
+        return
     if not args.serial:
         return
     if args.blocks is not None and args.blocks < 1 or args.cooldown < 0:
         parser.error("Specify a positive block count and a nonnegative cooldown")
     device = Device(args.serial)
+    fingerprint = out / "device.json"
+    saved = json.loads(fingerprint.read_text()) if fingerprint.exists() else None
+    if saved and (saved["serial"] != args.serial or saved["seed"] != args.seed):
+        parser.error("Changed device or seed. Use a fresh --run name.")
+    if device.adb("shell", "pm", "path", PACKAGE, "||", "true").strip():
+        device.wait_for_idle(out)
     if args.install:
-        device.install()
-    out = ROOT / "runs" / args.run
+        device.install(saved)
     out.mkdir(parents=True, exist_ok=True)
     if args.stage == "F":
         candidate = out / "finalist.json"
@@ -243,14 +312,16 @@ def main():
         if candidate.exists() and json.loads(candidate.read_text()) != settings:
             parser.error("Finalist settings changed. Choose a new --run for each configuration.")
         candidate.write_text(json.dumps(settings, indent=2) + "\n")
-    fingerprint = out / "device.json"
     build = dict(serial=args.serial, seed=args.seed,
                  revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PROJECT, text=True).strip(),
                  dirty=bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=PROJECT)))
     for pkg in (PACKAGE, PACKAGE+".test"):
-        apk = device.adb("shell", "pm", "path", pkg).decode().splitlines()[0].split(":", 1)[1]
+        paths = device.adb("shell", "pm", "path", pkg, "||", "true").decode().splitlines()
+        if not paths or not paths[0].startswith("package:"):
+            parser.error(f"Missing {pkg}. Build the lab APKs and use --install.")
+        apk = paths[0].split(":", 1)[1]
         build[pkg] = device.adb("shell", "sha256sum", apk).decode().split()[0]
-    if fingerprint.exists() and json.loads(fingerprint.read_text()) != build:
+    if saved and saved != build:
         parser.error("Changed device, seed or build. Use a fresh --run name.")
     fingerprint.write_text(json.dumps(build, indent=2) + "\n")
     completed = 0
@@ -262,8 +333,13 @@ def main():
         if plan.exists() and json.loads(plan.read_text()) != version:
             raise ValueError(f"Changed inputs in {plan}. Use a fresh --run name.")
         if (folder / "complete").exists():
+            if not plan.exists():
+                raise ValueError(f"Missing saved plan in {folder}")
+            check_records(folder, block)
             continue
         if plan.exists():
+            if device.recover(block, folder):
+                continue
             previous = folder / "attempts" / str(time.time_ns())
             previous.mkdir(parents=True)
             for item in folder.iterdir():
@@ -277,8 +353,14 @@ def main():
         completed += 1
         if completed == args.blocks:
             break
+    report(out)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    main()
+    try:
+        main()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"{exc}. For a USB interruption reconnect and rerun with the same --run.") from None
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        raise SystemExit(str(exc)) from None
