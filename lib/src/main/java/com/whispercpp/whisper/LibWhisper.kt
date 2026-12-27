@@ -7,15 +7,63 @@ import androidx.annotation.Keep
 import kotlinx.coroutines.*
 import java.io.File
 import java.io.InputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
 private const val LOG_TAG = "LibWhisper"
 
+class DecodeTimeout : Exception("Whisper deadline reached")
+
+data class DecodeTrace(
+    val attempts: Int, val fallbacks: Int, val status: String, val abortLatencyMs: Double?
+)
+
+/** One per hold. Release may shorten an in-flight call's deadline, never extend it. */
+class DecodeControl {
+    private var signal: ByteBuffer? = null
+    private var releaseDeadline = Long.MAX_VALUE
+    private var callDeadline = Long.MAX_VALUE
+    private val deadline get() = minOf(releaseDeadline, callDeadline)
+    private var cancelledAt: Long? = null
+
+    @Synchronized fun limitAt(timeNs: Long) {
+        releaseDeadline = minOf(releaseDeadline, timeNs)
+        signal?.let { WhisperLib.setDeadline(it, deadline) }
+    }
+
+    @Synchronized fun cancel() {
+        if (cancelledAt == null) cancelledAt = System.nanoTime()
+        limitAt(0)
+    }
+
+    @Synchronized internal fun begin(callDeadline: Long): ByteBuffer {
+        check(signal == null)
+        this.callDeadline = callDeadline
+        return ByteBuffer.allocateDirect(Long.SIZE_BYTES).also {
+            WhisperLib.setDeadline(it, deadline)
+            signal = it
+        }
+    }
+
+    @Synchronized internal fun end(status: Int, counts: IntArray): DecodeTrace {
+        signal = null
+        val now = System.nanoTime()
+        val cancelled = cancelledAt
+        val stoppedAt = cancelled ?: deadline.takeIf { now >= it }
+        val result = when {
+            cancelled != null -> "cancelled"
+            stoppedAt != null -> "timed_out"
+            status != 0 -> "failed"
+            else -> "completed"
+        }
+        callDeadline = Long.MAX_VALUE
+        return DecodeTrace(counts[0], counts[1], result, stoppedAt?.let { (now - it) / 1e6 })
+    }
+}
+
 class WhisperContext private constructor(private var ptr: Long) {
     // Meet Whisper C++ constraint: Don't access from more than one thread at a time.
-    private val scope: CoroutineScope = CoroutineScope(
-        Executors.newSingleThreadExecutor().asCoroutineDispatcher()
-    )
+    private val worker = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
 
     suspend fun transcribeData(
         data: FloatArray,
@@ -30,7 +78,25 @@ class WhisperContext private constructor(private var ptr: Long) {
         live: Boolean,
         initialPrompt: String?,
         onPartialTranscript: ((String) -> Unit)? = null
-    ): String = withContext(scope.coroutineContext) {
+    ): String = transcribe(data, printTimestamp, live, initialPrompt, onPartialTranscript)
+
+    suspend fun decodeHold(
+        data: FloatArray,
+        prompt: String?,
+        control: DecodeControl,
+        timeoutMs: Long,
+        noFallback: Boolean,
+        trace: (DecodeTrace) -> Unit
+    ): String = transcribe(data, false, true, prompt, null, control,
+        if (timeoutMs > 0) System.nanoTime() + timeoutMs * 1_000_000 else Long.MAX_VALUE,
+        noFallback, trace)
+
+    private suspend fun transcribe(
+        data: FloatArray, printTimestamp: Boolean, live: Boolean, initialPrompt: String?,
+        onPartialTranscript: ((String) -> Unit)?, control: DecodeControl? = null,
+        callDeadline: Long = Long.MAX_VALUE, noFallback: Boolean = false,
+        trace: ((DecodeTrace) -> Unit)? = null
+    ): String = withContext(worker) {
         require(ptr != 0L)
         val numThreads = WhisperCpuConfig.preferredThreadCount
         Log.d(LOG_TAG, "Selecting $numThreads threads")
@@ -51,7 +117,22 @@ class WhisperContext private constructor(private var ptr: Long) {
             require('\u0000' !in it)
             (it + '\u0000').encodeToByteArray()
         }
-        val result = WhisperLib.fullTranscribe(ptr, numThreads, data, listener, live, prompt)
+        val counts = if (control != null) IntArray(2) else null
+        val signal = control?.begin(callDeadline)
+        var result = -1
+        try {
+            result = WhisperLib.fullTranscribe(ptr, numThreads, data, listener, live, prompt,
+                signal, noFallback, counts)
+        } finally {
+            if (control != null) {
+                val record = control.end(result, checkNotNull(counts))
+                trace?.invoke(record)
+                when (record.status) {
+                    "cancelled" -> throw CancellationException("Hold cancelled")
+                    "timed_out" -> throw DecodeTimeout()
+                }
+            }
+        }
         check(result == 0) { "Whisper transcription failed (error $result)" }
         val textCount = WhisperLib.getTextSegmentCount(ptr)
         return@withContext buildString {
@@ -67,15 +148,15 @@ class WhisperContext private constructor(private var ptr: Long) {
         }
     }
 
-    suspend fun benchMemory(nthreads: Int): String = withContext(scope.coroutineContext) {
+    suspend fun benchMemory(nthreads: Int): String = withContext(worker) {
         return@withContext WhisperLib.benchMemcpy(nthreads)
     }
 
-    suspend fun benchGgmlMulMat(nthreads: Int): String = withContext(scope.coroutineContext) {
+    suspend fun benchGgmlMulMat(nthreads: Int): String = withContext(worker) {
         return@withContext WhisperLib.benchGgmlMulMat(nthreads)
     }
 
-    suspend fun release() = withContext(scope.coroutineContext) {
+    suspend fun release() = withContext(worker) {
         if (ptr != 0L) {
             WhisperLib.freeContext(ptr)
             ptr = 0
@@ -171,13 +252,17 @@ private class WhisperLib {
         external fun initContextFromAsset(assetManager: AssetManager, assetPath: String): Long
         external fun initContext(modelPath: String): Long
         external fun freeContext(contextPtr: Long)
+        external fun setDeadline(signal: ByteBuffer, deadlineNs: Long)
         external fun fullTranscribe(
             contextPtr: Long,
             numThreads: Int,
             audioData: FloatArray,
             listener: TranscriptListener?,
             live: Boolean,
-            prompt: ByteArray?
+            prompt: ByteArray?,
+            signal: ByteBuffer?,
+            noFallback: Boolean,
+            counts: IntArray?
         ): Int
         external fun getTextSegmentCount(contextPtr: Long): Int
         external fun getTextSegment(contextPtr: Long, index: Int): String

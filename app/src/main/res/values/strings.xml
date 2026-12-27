@@ -12,8 +12,11 @@
     <string name="push_to_talk_freeze_accessibility">Open Accessibility</string>
     <string name="push_to_talk_hold">Hold to talk</string>
     <string name="push_to_talk_listening">Listening…</string>
-    <string name="push_to_talk_inserting">Inserting…</string>
+    <string name="push_to_talk_inserting">Processing…</string>
     <string name="push_to_talk_loading">Loading model…</string>
     <string name="push_to_talk_permission">Open Whisper and grant microphone access to dictate.</string>
     <string name="push_to_talk_error">Whisper could not transcribe this recording.</string>
+    <string name="push_to_talk_stopped">Stopped. Release mic</string>
+    <string name="push_to_talk_retry">Hold to retry</string>
+    <string name="push_to_talk_partial">Dictation stopped early. The ending is missing.</string>
 </resources>

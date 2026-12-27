@@ -24,6 +24,8 @@ import com.whispercppdemo.WhisperModel
 import com.whispercppdemo.dictation.FloatingMicSettings.LOG_TAG
 import com.whispercppdemo.recorder.Recorder
 import com.whispercppdemo.recorder.HoldSettings
+import com.whispercppdemo.recorder.HoldOutcome
+import com.whispercppdemo.recorder.HoldSession
 import com.whispercppdemo.recorder.transcribeLive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -55,7 +57,8 @@ class PushToTalkService : AccessibilityService() {
     private var recorder: Recorder? = null
     private var dictation: Job? = null
     private var pressedPointer = -1
-    private var releaseAt: Long? = null
+    private var session: HoldSession? = null
+    private var retry = false
     private var lastCommitId: Int? = null
 
     override fun onServiceConnected() {
@@ -156,11 +159,12 @@ class PushToTalkService : AccessibilityService() {
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                         if (event.getPointerId(event.actionIndex) == pressedPointer) {
                             pressedPointer = -1
-                            releaseAt = SystemClock.elapsedRealtime()
+                            val releasedNs = System.nanoTime()
                             recorder?.let {
                                 Log.d(LOG_TAG, "capture=${it.id} released")
                                 it.stop()
                             }
+                            session?.release(releasedNs)
                             updateMic()
                             view.performClick()
                         }
@@ -212,41 +216,64 @@ class PushToTalkService : AccessibilityService() {
             return rejectPress("model_loading")
         }
         val recording = Recorder()
+        val settings = WhisperModel.experiment?.settings ?: HoldSettings.floating
+        val hold = HoldSession(settings)
         recorder = recording
-        releaseAt = null
-        Log.d(LOG_TAG, "capture=${recording.id} pressed")
+        session = hold
+        retry = false
+        val tag = "capture=${recording.id}"
+        Log.d(LOG_TAG, "$tag pressed")
         dictation = scope.launch {
+            var outcome = HoldOutcome.CANCELLED
             try {
-                val experiment = WhisperModel.experiment
-                val text = recording.transcribeLive(
-                    decode = { audio, _ -> context.transcribeWithPrompt(audio, printTimestamp = false, live = true,
-                        initialPrompt = experiment?.settings?.prompt) },
-                    onTranscript = {},
-                    previewWhileRecording = experiment != null,
-                    settings = experiment?.settings ?: HoldSettings()
-                ).lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ")
-                val released = releaseAt
-                if (released != null && text.isNotEmpty() && requested && editor.currentInputStarted &&
+                val result = hold.resolve(onInterrupted = {
+                    recording.stop()
+                    Log.d(LOG_TAG, "$tag interrupted while_pressed=${pressedPointer != -1}")
+                    updateMic()
+                }) {
+                    recording.transcribeLive(
+                        decode = { audio, _ ->
+                            context.decodeHold(audio, settings.prompt, hold.control,
+                                settings.segmentTimeoutMs, settings.noFallback) { trace ->
+                                Log.d(LOG_TAG, "$tag status=${trace.status} attempts=${trace.attempts} " +
+                                    "fallbacks=${trace.fallbacks} abort_latency_ms=${trace.abortLatencyMs}")
+                            }
+                        },
+                        onTranscript = {},
+                        previewWhileRecording = settings.previews,
+                        settings = settings
+                    )
+                }
+                outcome = result.outcome
+                val eligible = session === hold && requested && FloatingMicSettings.hasMicrophone(this@PushToTalkService) &&
+                    editor.currentInputStarted && editor.currentInputConnection != null &&
                     editor.currentInputEditorInfo?.allowsDictation() == true
-                ) {
+                if (hold.claim(result, eligible)) {
+                    val text = result.text.lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ")
                     lastCommitId = recording.id
                     connection.commitText(text, 1, null)
-                    val elapsed = SystemClock.elapsedRealtime() - released
-                    Log.d(LOG_TAG, "capture=${recording.id} insert_requested chars=${text.length} release_to_insert_ms=$elapsed")
-                } else {
-                    Log.d(LOG_TAG, "capture=${recording.id} insert_skipped released=${released != null} has_text=${text.isNotEmpty()}")
+                    val elapsed = (System.nanoTime() - checkNotNull(hold.releaseNs)) / 1_000_000
+                    Log.d(LOG_TAG, "$tag insert_requested chars=${text.length} release_to_insert_ms=$elapsed")
+                    if (outcome == HoldOutcome.INTERRUPTED) {
+                        Toast.makeText(this@PushToTalkService, R.string.push_to_talk_partial, Toast.LENGTH_LONG).show()
+                    }
+                } else if (eligible && (outcome == HoldOutcome.TIMED_OUT || outcome == HoldOutcome.INTERRUPTED)) {
+                    retry = true
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                Log.w(LOG_TAG, "capture=${recording.id} failed")
+                outcome = HoldOutcome.FAILED
+                retry = true
                 showFailure(failure)
             } finally {
-                if (recorder === recording) {
+                if (session === hold) {
                     recorder = null
+                    session = null
                     pressedPointer = -1
-                    releaseAt = null
                     updateMic()
+                    val ready = hold.releaseNs?.let { (System.nanoTime() - it) / 1_000_000 }
+                    Log.d(LOG_TAG, "$tag outcome=$outcome release_to_ready_ms=$ready")
                 }
             }
         }
@@ -260,7 +287,7 @@ class PushToTalkService : AccessibilityService() {
 
     private fun cancelDictation(reason: String) {
         pressedPointer = -1
-        releaseAt = null
+        session?.cancel()
         recorder?.let {
             Log.d(LOG_TAG, "capture=${it.id} cancelled reason=$reason")
             it.stop()
@@ -271,12 +298,15 @@ class PushToTalkService : AccessibilityService() {
 
     private fun updateMic() {
         val button = mic ?: return
-        val listening = pressedPointer != -1
+        val stopped = session?.interrupted == true && pressedPointer != -1
+        val listening = pressedPointer != -1 && !stopped
         button.setText(
             when {
+                stopped -> R.string.push_to_talk_stopped
                 listening -> R.string.push_to_talk_listening
                 recorder != null -> R.string.push_to_talk_inserting
                 modelLoad?.isActive == true -> R.string.push_to_talk_loading
+                retry -> R.string.push_to_talk_retry
                 else -> R.string.push_to_talk_hold
             }
         )

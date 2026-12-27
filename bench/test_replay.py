@@ -95,6 +95,23 @@ class ReplayTest(unittest.TestCase):
         self.save("events.jsonl", self.events)
         self.assertEqual(check_records(self.folder, self.block), 1)
 
+    def test_timeout_must_have_a_deadline_trace_and_no_short_commit(self):
+        trial = self.block["trials"][0]
+        trial.update(previews=False, release_timeout_ms=2000, paced=True)
+        event = self.events[0]
+        event.update(previews=False, no_fallback=False, outcome="TIMED_OUT", timed_out=True,
+                     abort_latency_ms=2, release_to_ready_ms=2002)
+        event["calls"][0]["status"] = "timed_out"
+        self.save("events.jsonl", self.events)
+        with self.assertRaisesRegex(ValueError, "timeout recovery"):
+            check_records(self.folder, self.block)
+        self.save("outputs.jsonl", [dict(id=t["id"], text="") for t in self.block["trials"]])
+        self.assertEqual(check_records(self.folder, self.block), 1)
+        event["calls"][0]["status"] = "completed"
+        self.save("events.jsonl", self.events)
+        with self.assertRaisesRegex(ValueError, "timeout recovery"):
+            check_records(self.folder, self.block)
+
     def test_only_recovers_the_right_attempt(self):
         device = Device("note")
         with patch.object(device, "status") as status, patch.object(device, "pull_records") as pull:

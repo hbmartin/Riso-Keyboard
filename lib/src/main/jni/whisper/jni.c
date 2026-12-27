@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <sys/sysinfo.h>
 #include <string.h>
 #include <time.h>
@@ -163,7 +164,30 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_freeContext(
     whisper_free(context);
 }
 
+// The direct buffer is held by the JNI call. Only this atomic is shared with
+// the UI thread. Neither the UI nor an abort callback touches whisper_context.
+typedef _Atomic(int64_t) decode_deadline;
+
+JNIEXPORT void JNICALL
+Java_com_whispercpp_whisper_WhisperLib_00024Companion_setDeadline(
+        JNIEnv *env, jobject thiz, jobject signal, jlong deadline_ns) {
+    UNUSED(thiz);
+    decode_deadline *deadline = (*env)->GetDirectBufferAddress(env, signal);
+    atomic_store(deadline, deadline_ns);
+}
+
+static bool abort_decode(void *data) {
+    const int64_t deadline = atomic_load((decode_deadline *) data);
+    if (deadline == INT64_MAX) return false;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return deadline == 0 || (int64_t) now.tv_sec * 1000000000 + now.tv_nsec >= deadline;
+}
+
 struct transcript_preview {
+    int attempts;
+    int fallbacks;
+    bool started_window;
     JNIEnv *env;
     jobject listener;
     jmethodID on_update;
@@ -199,7 +223,9 @@ static void clear_partial(struct transcript_preview *preview) {
 static bool begin_preview_window(struct whisper_context *ctx, struct whisper_state *state, void *user_data) {
     UNUSED(ctx);
     UNUSED(state);
-    clear_partial(user_data);
+    struct transcript_preview *preview = user_data;
+    preview->started_window = false;
+    clear_partial(preview);
     return true;
 }
 
@@ -214,9 +240,15 @@ static void preview_tokens(struct whisper_context *ctx, struct whisper_state *st
         return;
     }
     if (count == 0) {
+        // Whisper filters the empty sequence once per temperature, before
+        // forking greedy candidates. A fresh encoder window is not a retry.
+        preview->attempts++;
+        if (preview->started_window) preview->fallbacks++;
+        preview->started_window = true;
         clear_partial(preview);
         return;
     }
+    if (!preview->listener) return;
 
     const whisper_token end_of_text = whisper_token_eot(ctx);
     if (tokens[count - 1].id >= end_of_text) {
@@ -274,7 +306,8 @@ static void preview_new_segments(struct whisper_context *ctx, struct whisper_sta
 JNIEXPORT jint JNICALL
 Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
         JNIEnv *env, jobject thiz, jlong context_ptr, jint num_threads, jfloatArray audio_data,
-        jobject listener, jboolean live, jbyteArray prompt) {
+        jobject listener, jboolean live, jbyteArray prompt,
+        jobject signal, jboolean no_fallback, jintArray counts) {
     UNUSED(thiz);
     struct whisper_context *context = (struct whisper_context *) context_ptr;
     const jsize audio_data_length = (*env)->GetArrayLength(env, audio_data);
@@ -299,7 +332,19 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
         params.audio_ctx = min(whisper_n_audio_ctx(context), max(256, positions + 50));
     }
 
+    if (no_fallback) params.temperature_inc = 0.0f;
+    if (signal) {
+        params.abort_callback = abort_decode;
+        params.abort_callback_user_data = (*env)->GetDirectBufferAddress(env, signal);
+    }
     struct transcript_preview preview = {};
+    if (listener || counts) {
+        preview.caller = pthread_self();
+        params.encoder_begin_callback = begin_preview_window;
+        params.encoder_begin_callback_user_data = &preview;
+        params.logits_filter_callback = preview_tokens;
+        params.logits_filter_callback_user_data = &preview;
+    }
     if (listener != NULL) {
         jclass listener_class = (*env)->GetObjectClass(env, listener);
         if (listener_class == NULL) {
@@ -312,11 +357,6 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
         if (preview.on_update == NULL) {
             return -1;
         }
-        preview.caller = pthread_self();
-        params.encoder_begin_callback = begin_preview_window;
-        params.encoder_begin_callback_user_data = &preview;
-        params.logits_filter_callback = preview_tokens;
-        params.logits_filter_callback_user_data = &preview;
         params.new_segment_callback = preview_new_segments;
         params.new_segment_callback_user_data = &preview;
     }
@@ -335,7 +375,12 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
     whisper_reset_timings(context);
 
     LOGI("About to run whisper_full");
-    const int status = whisper_full(context, params, audio_data_arr, audio_data_length);
+    const int status = signal && abort_decode(params.abort_callback_user_data)
+            ? -1 : whisper_full(context, params, audio_data_arr, audio_data_length);
+    if (counts) {
+        const jint values[2] = { preview.attempts, preview.fallbacks };
+        (*env)->SetIntArrayRegion(env, counts, 0, 2, values);
+    }
     if (prompt_bytes != NULL) {
         (*env)->ReleaseByteArrayElements(env, prompt, prompt_bytes, JNI_ABORT);
     }
