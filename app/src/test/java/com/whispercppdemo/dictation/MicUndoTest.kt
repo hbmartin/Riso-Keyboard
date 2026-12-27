@@ -43,7 +43,8 @@ class MicUndoTest {
         val editor = FakeEditor("See you at noon")
         val undo = offer(editor, " tomorrow morning")
         undo.undo(editor)
-        settle { editor.text == "See you at noon" }
+        settle { !undo.busy }
+        assertEquals("See you at noon", editor.text)
         assertEquals(15 to 15, editor.selection)
         assertFalse(undo.visible)
     }
@@ -53,7 +54,8 @@ class MicUndoTest {
         val undo = offer(editor, "Benedict")
         assertEquals("Meet Benedict today", editor.text)
         undo.undo(editor)
-        settle { editor.selection == 5 to 9 }
+        settle { !undo.busy }
+        assertEquals(5 to 9, editor.selection)
         assertEquals("Meet Anna today", editor.text)
     }
 
@@ -66,7 +68,8 @@ class MicUndoTest {
         delay(700)
         assertEquals("Hi there", editor.text)
         answer.countDown()
-        settle { editor.text == "Hi" }
+        settle { !undo.busy }
+        assertEquals("Hi", editor.text)
     }
 
     @Test fun untouchedOfferStillExpires() = runBlocking {
@@ -74,7 +77,7 @@ class MicUndoTest {
         val undo = offer(editor, " there", offerMs = 500)
         settle { !undo.visible }
         undo.undo(editor)
-        delay(50)
+        assertFalse(undo.busy)
         assertEquals("Hi there", editor.text)
     }
 
@@ -82,9 +85,12 @@ class MicUndoTest {
         for (failure in listOf<(EditorSlice) -> EditorSlice?>({ null }, { it.copy(text = "changed") })) {
             val editor = FakeEditor("Meet Anna today", 5, 9)
             val undo = offer(editor, "Benedict")
-            editor.answer = { if (it.start == it.end) it else failure(it) }
+            editor.onSelect = { old, new -> undo.selectionChanged(old.first, old.second, new.first, new.second) }
+            var selectedReads = 0
+            editor.answer = { if (it.start != it.end && ++selectedReads == 1) failure(it) else it }
             undo.undo(editor)
-            settle { editor.selections == listOf(5 to 13, 13 to 13) }
+            settle { !undo.busy }
+            assertEquals(listOf(5 to 13, 13 to 13), editor.selections)
             assertEquals("Meet Benedict today", editor.text)
             assertEquals(13 to 13, editor.selection)
         }
@@ -104,9 +110,14 @@ class MicUndoTest {
         undo.undo(editor)
         settle { selected.count == 0L }
         undo.clear()
+        assertTrue(undo.busy)
         answer.countDown()
-        settle { editor.selection == 8 to 8 }
+        settle { !undo.busy }
+        assertEquals(8 to 8, editor.selection)
         assertEquals("Hi there", editor.text)
+        assertTrue(undo.selectionChanged(8, 8, 2, 8))
+        assertTrue(undo.selectionChanged(2, 8, 8, 8))
+        assertFalse(undo.selectionChanged(8, 8, 1, 1))
     }
 
     @Test fun movedCursorStaysWhereTheUserPutIt() = runBlocking {
@@ -121,7 +132,7 @@ class MicUndoTest {
         }
         undo.undo(editor)
         settle { moved.count == 0L }
-        delay(100)
+        settle { !undo.busy }
         assertEquals("Hi there", editor.text)
         assertEquals(1 to 1, editor.selection)
         assertEquals(listOf(2 to 8), editor.selections)
@@ -131,25 +142,137 @@ class MicUndoTest {
         val editor = FakeEditor("Hi", selectable = false)
         val undo = offer(editor, " there")
         undo.undo(editor)
-        settle { editor.selections.isNotEmpty() }
-        delay(100)
+        settle { !undo.busy }
+        assertEquals(listOf(2 to 8), editor.selections)
         assertEquals("Hi there", editor.text)
         assertEquals(8 to 8, editor.selection)
     }
 
+    @Test fun ignoredUndoCommitDoesNotLeaveTextForTheNextKeyToOverwrite() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        editor.replacement = { null }
+
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals(8 to 8, editor.selection)
+        editor.replacement = { it }
+        editor.commit("!")
+        assertEquals("Hi there!", editor.text)
+    }
+
+    @Test fun rejectedOrFilteredRestoreDoesNotSelectAnUnverifiedRange() = runBlocking {
+        for (replacement in listOf(null, "X")) {
+            val editor = FakeEditor("Meet Anna today", 5, 9)
+            val undo = offer(editor, "Benedict")
+            editor.replacement = { replacement }
+
+            undo.undo(editor)
+            settle { !undo.busy }
+
+            assertEquals(if (replacement == null) "Meet Benedict today" else "Meet X today", editor.text)
+            assertEquals(if (replacement == null) 13 to 13 else 6 to 6, editor.selection)
+            assertFalse(editor.selections.contains(5 to 9))
+        }
+    }
+
+    @Test fun aSelectionUpdateAfterTheEditorReadsTheRangeCancelsThePendingWrite() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Benedict")
+        val captured = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        editor.answer = { slice ->
+            if (slice.start != slice.end) {
+                captured.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+            slice
+        }
+        undo.undo(editor)
+        settle { captured.count == 0L }
+
+        editor.selection = 0 to 4
+        undo.selectionChanged(5, 13, 0, 4)
+        release.countDown()
+        settle { !undo.busy }
+
+        assertEquals("Meet Benedict today", editor.text)
+        assertEquals(0 to 4, editor.selection)
+        assertEquals(listOf(5 to 13), editor.selections)
+    }
+
+    @Test fun cleanupReadTimeoutPreservesASelectionTheUserMoved() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        val cleanup = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var selectedReads = 0
+        editor.onSelect = { old, new -> undo.selectionChanged(old.first, old.second, new.first, new.second) }
+        editor.answer = { slice ->
+            if (slice.start == slice.end) slice else {
+                if (++selectedReads == 2) {
+                    cleanup.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                null
+            }
+        }
+        undo.undo(editor)
+        settle { cleanup.count == 0L }
+
+        editor.selection = 1 to 1
+        undo.selectionChanged(2, 8, 1, 1)
+        release.countDown()
+        settle { !undo.busy }
+
+        assertEquals(1 to 1, editor.selection)
+        assertEquals(listOf(2 to 8), editor.selections)
+    }
+
+    @Test fun repeatedReadTimeoutDoesNotUseAStaleSelectionCallback() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        editor.onSelect = { old, new -> undo.selectionChanged(old.first, old.second, new.first, new.second) }
+        var selectedReads = 0
+        editor.answer = { slice ->
+            if (slice.start == slice.end) slice else {
+                // The editor moves locally before the service receives the selection update.
+                if (++selectedReads == 2) editor.selection = 1 to 1
+                null
+            }
+        }
+
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals(1 to 1, editor.selection)
+        assertEquals(listOf(2 to 8), editor.selections)
+    }
+
+    @Test fun cleanupDoesNotGuessTheAbsoluteSelectionFromAnUnknownOffset() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        editor.answer = { slice ->
+            if (slice.start == slice.end) slice else slice.copy(
+                offset = -1, start = slice.start + 1, end = slice.end + 1
+            )
+        }
+
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals("Hi there", editor.text)
+        assertEquals(listOf(2 to 8), editor.selections)
+    }
+
     /** Dictates into the editor and waits until Undo is on offer. */
     private suspend fun CoroutineScope.offer(editor: FakeEditor, text: String, offerMs: Long = 10_000): MicUndo {
-        var reads = 0
-        editor.onRead = { reads++ }
         val undo = MicUndo(this, offerMs) {}
-        undo.prepare(editor)
-        settle { reads == 1 }
-        delay(20)
+        undo.prepare(editor).join()
         editor.commit(text)
         undo.committed(editor, text)
         settle { undo.visible }
-        editor.onRead = {}
-        editor.selections.clear()
         return undo
     }
 
@@ -161,6 +284,8 @@ class MicUndoTest {
         @Volatile var selection = start to end
         @Volatile var onRead: () -> Unit = {}
         @Volatile var answer: (EditorSlice) -> EditorSlice? = { it }
+        @Volatile var replacement: (String) -> String? = { it }
+        var onSelect: (Pair<Int, Int>, Pair<Int, Int>) -> Unit = { _, _ -> }
         val selections = mutableListOf<Pair<Int, Int>>()
 
         override fun read(before: Int, after: Int): EditorSlice? {
@@ -172,13 +297,18 @@ class MicUndoTest {
 
         override fun select(start: Int, end: Int) {
             selections += start to end
-            if (selectable) selection = start to end
+            if (selectable) {
+                val previous = selection
+                selection = start to end
+                onSelect(previous, selection)
+            }
         }
 
         override fun commit(text: String) {
+            val value = replacement(text) ?: return
             val (start, end) = selection
-            this.text = this.text.replaceRange(start, end, text)
-            selection = start + text.length to start + text.length
+            this.text = this.text.replaceRange(start, end, value)
+            selection = start + value.length to start + value.length
         }
     }
 }

@@ -3,12 +3,15 @@ package com.whispercppdemo.dictation
 import android.accessibilityservice.InputMethod.AccessibilityInputConnection
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** A small window around the cursor. All indices are UTF-16, as in InputConnection. */
 internal data class EditorSlice(val text: String, val offset: Int, val start: Int, val end: Int) {
@@ -32,9 +35,14 @@ internal data class MicEdit(val expected: EditorSlice, val from: Int, val replac
     val caret = expected.offset + expected.end
     val length = caret - from
     val selected = expected.copy(start = from - expected.offset)
+    val restored = selected.copy(
+        text = selected.text.replaceRange(selected.start, selected.end, replaced),
+        start = selected.start + replaced.length,
+        end = selected.start + replaced.length
+    )
 }
 
-/** The editor calls Undo needs. Commands and reads reach the editor in call order. */
+/** Undo's editor calls. A read and a subsequent edit are separate editor operations. */
 internal interface UndoEditor {
     /** Blocks. Null when the editor declines or takes too long. */
     fun read(before: Int, after: Int): EditorSlice?
@@ -67,7 +75,9 @@ internal class MicUndo(
     private var expiry: Job? = null
     private var before: EditorSlice? = null
     private var edit: MicEdit? = null
-    private var selecting = false
+    private var attempt: Attempt? = null
+    private var delayedEchoes: SelectionEchoes? = null
+    val busy: Boolean get() = attempt != null
     var visible = false
         private set
 
@@ -75,9 +85,9 @@ internal class MicUndo(
     private suspend fun snapshot(editor: UndoEditor, extra: Int = 0) =
         withContext(Dispatchers.IO) { editor.read(EditorSlice.CONTEXT + extra, EditorSlice.CONTEXT) }
 
-    fun prepare(editor: UndoEditor) {
+    fun prepare(editor: UndoEditor): Job {
         clear()
-        read = scope.launch { before = snapshot(editor) }
+        return scope.launch { before = snapshot(editor) }.also { read = it }
     }
 
     fun committed(editor: UndoEditor, text: String) {
@@ -97,59 +107,139 @@ internal class MicUndo(
         }
     }
 
-    fun selectionChanged(start: Int, end: Int) {
-        val change = edit ?: return
-        if (end != change.caret || start != (if (selecting) change.from else change.caret)) clear()
+    /** Returns true for selection updates produced by Undo, including delayed editor callbacks. */
+    fun selectionChanged(oldStart: Int, oldEnd: Int, start: Int, end: Int): Boolean {
+        val previous = Selection(oldStart, oldEnd)
+        val next = Selection(start, end)
+        val active = attempt
+        if (active != null) {
+            if (active.echoes.accept(previous, next)) return true
+            // The dictation's own caret update can arrive after Undo was tapped.
+            if (!active.selectionRequested && next == active.initialCaret) return true
+            active.selectionMoved = true
+            active.cancel()
+            return false
+        }
+        if (delayedEchoes?.accept(previous, next) == true) return true
+        delayedEchoes = null
+        val change = edit
+        if (change != null && next != Selection(change.caret, change.caret)) clear()
+        return false
     }
 
     fun undo(editor: UndoEditor) {
         val change = edit ?: return
-        if (!visible) return
-        // The tap was in time. A slow editor must not let the offer expire underneath it.
+        if (!visible || busy) return
         expiry?.cancel()
         visible = false
+        val active = Attempt(change)
+        attempt = active
+        delayedEchoes = null
         redraw()
-        read = scope.launch {
-            var highlighted = false
+        active.job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var restored = false
             try {
                 if (snapshot(editor, change.length) != change.expected) return@launch
-                // Replace an exact range. deleteSurroundingText counts back from the keyboard's composing
-                // text instead of the cursor. An editor may ignore the selection, so verify it first.
-                selecting = true
-                highlighted = true
+                active.selectionRequested = true
+                active.echoes.expect(active.highlight)
                 editor.select(change.from, change.caret)
-                if (snapshot(editor) != change.selected) return@launch
-                editor.commit(change.replaced)
-                highlighted = false
-                if (change.replaced.isNotEmpty()) {
-                    editor.select(change.from, change.from + change.replaced.length)
+                // Keep the final read and request together to avoid a dispatcher hop between them.
+                // The editor can still change locally before it applies this separate command.
+                restored = withContext(Dispatchers.IO) {
+                    if (editor.read(EditorSlice.CONTEXT, EditorSlice.CONTEXT) != change.selected ||
+                        !isActive || active.cancelled.get()) return@withContext false
+                    active.echoes.expect(active.restoredCaret)
+                    editor.commit(change.replaced)
+                    val result = editor.read(EditorSlice.CONTEXT + change.replaced.length, EditorSlice.CONTEXT)
+                    if (result != change.restored || !isActive || active.cancelled.get()) return@withContext false
+                    if (change.replaced.isNotEmpty()) {
+                        active.echoes.expect(Selection(change.from, active.restoredCaret.end))
+                        editor.select(change.from, active.restoredCaret.end)
+                    }
+                    true
                 }
             } finally {
-                if (highlighted) withContext(NonCancellable) { unselect(editor, change) }
-                if (edit === change) clear()
+                try {
+                    if (active.selectionRequested && !restored) withContext(NonCancellable) {
+                        unselect(editor, change, active)
+                    }
+                } finally {
+                    if (!active.selectionMoved && !active.editorChanged) delayedEchoes = active.echoes
+                    attempt = null
+                    clear()
+                    redraw()
+                }
             }
         }
     }
 
-    /** The next key would replace a selected insertion. Leave a cursor that has moved elsewhere alone. */
-    private suspend fun unselect(editor: UndoEditor, change: MicEdit) {
+    private suspend fun unselect(editor: UndoEditor, change: MicEdit, active: Attempt) {
+        if (active.selectionMoved || active.editorChanged) return
         val now = snapshot(editor)
-        if (now == null || (now.offset + now.start == change.from && now.offset + now.end == change.caret)) {
+        if (active.selectionMoved || active.editorChanged) return
+        // A timeout or unknown offset cannot establish where the editor's cursor is now.
+        if (now != null && now.offset >= 0 &&
+            Selection(now.offset + now.start, now.offset + now.end) == active.highlight
+        ) {
+            active.echoes.expect(Selection(change.caret, change.caret))
             editor.select(change.caret, change.caret)
         }
+    }
+
+    fun editorChanged() {
+        attempt?.editorChanged = true
+        delayedEchoes = null
+        clear()
     }
 
     fun clear() {
         read?.cancel()
         expiry?.cancel()
+        attempt?.cancel()
         read = null
         expiry = null
         before = null
         edit = null
-        selecting = false
         if (visible) {
             visible = false
             redraw()
+        }
+    }
+
+    private data class Selection(val start: Int, val end: Int)
+
+    private class Attempt(change: MicEdit) {
+        val cancelled = AtomicBoolean()
+        val initialCaret = Selection(change.caret, change.caret)
+        val highlight = Selection(change.from, change.caret)
+        val restoredCaret = Selection(change.from + change.replaced.length, change.from + change.replaced.length)
+        val echoes = SelectionEchoes(initialCaret)
+        var job: Job? = null
+        var selectionRequested = false
+        var selectionMoved = false
+        var editorChanged = false
+
+        fun cancel() {
+            cancelled.set(true)
+            job?.cancel()
+        }
+    }
+
+    /** Android can skip intermediate selections when it batches callbacks. */
+    private class SelectionEchoes(initial: Selection) {
+        private val positions = mutableListOf(initial)
+
+        @Synchronized
+        fun expect(selection: Selection) {
+            if (positions.last() != selection) positions.add(selection)
+        }
+
+        @Synchronized
+        fun accept(previous: Selection, next: Selection): Boolean {
+            val index = positions.indexOf(next)
+            if (index < 1 || positions.first() != previous) return false
+            positions.subList(0, index).clear()
+            return true
         }
     }
 

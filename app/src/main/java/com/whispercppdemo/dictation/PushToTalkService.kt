@@ -97,6 +97,7 @@ class PushToTalkService : AccessibilityService() {
     override fun onCreateInputMethod(): InputMethod = object : InputMethod(this) {
         override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
             lastCommitId = null
+            undo.editorChanged()
             cancelDictation("editor_started")
             Log.d(LOG_TAG, "editor started eligible=${attribute.allowsDictation()} restarting=$restarting")
             updateOverlay(attribute)
@@ -104,6 +105,7 @@ class PushToTalkService : AccessibilityService() {
 
         override fun onFinishInput() {
             lastCommitId = null
+            undo.editorChanged()
             hideMic()
         }
 
@@ -118,8 +120,9 @@ class PushToTalkService : AccessibilityService() {
             if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
                 lastCommitId?.let { Log.d(LOG_TAG, "capture=$it editor_selection_updated") }
                 lastCommitId = null
-                if (session != null) cancelDictation("selection_changed")
-                else undo.selectionChanged(newSelStart, newSelEnd)
+                if (!undo.selectionChanged(oldSelStart, oldSelEnd, newSelStart, newSelEnd) && session != null) {
+                    cancelDictation("selection_changed")
+                }
             }
         }
     }
@@ -230,7 +233,7 @@ class PushToTalkService : AccessibilityService() {
 
     private fun beginDictation(): Boolean {
         if (!requested || !unlocked) return rejectPress("unavailable")
-        if (recorder != null) return rejectPress("capture_busy")
+        if (recorder != null || undo.busy) return rejectPress("capture_busy")
         val editor = inputMethod ?: return rejectPress("input_method_unavailable")
         if (!editor.currentInputStarted || editor.currentInputEditorInfo?.allowsDictation() != true) {
             return rejectPress("editor_unavailable")
@@ -351,7 +354,10 @@ class PushToTalkService : AccessibilityService() {
     }
 
     private fun cancelDictation(reason: String, keepDrag: Boolean = false) {
-        if (!keepDrag) gesture.reset()
+        if (!keepDrag) {
+            gesture.reset()
+            mic?.cancelDrag()
+        }
         ticker?.cancel()
         undo.clear()
         retry = false
@@ -376,7 +382,7 @@ class PushToTalkService : AccessibilityService() {
             gesture.cancelZone -> getString(R.string.mic_cancel_hint)
             listening -> getString(R.string.push_to_talk_listening, seconds / 60, seconds % 60)
             pressed -> getString(R.string.push_to_talk_stopped)
-            recorder != null -> getString(R.string.push_to_talk_inserting)
+            recorder != null || undo.busy -> getString(R.string.push_to_talk_inserting)
             modelLoad?.isActive == true -> getString(R.string.push_to_talk_loading)
             retry -> getString(R.string.push_to_talk_retry)
             else -> ""
