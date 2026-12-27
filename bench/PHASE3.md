@@ -1,6 +1,10 @@
 # Phase 3 · Your voice
 
-**30 takes · about 14 minutes of recorded audio · 24 at home and 6 at the office**
+**[Short set](README.md#short-set-for-one-pass-on-the-note) · 25 takes · about 7 minutes of recorded audio · 20 at home and 5 at the office**
+
+With **Short set** selected, record groups 1–5 at home and slots 1–5 at the office. Skip every item starting with `6-`. Each clip gets one replay with `base`.
+
+**Full set · 30 takes · about 14 minutes of recorded audio · 24 at home and 6 at the office**
 
 This is set B in the [benchmark guide](README.md). Read these fictional emails in English at your usual dictation pace. Record each take once. The harness replays each recording three times on each of the three models.
 
@@ -179,4 +183,4 @@ Use a normal voice and your usual microphone distance. Choose a spot with typica
 
 ## Finish
 
-Check for six saved recordings in each of Ordinary, Term, Soft, Office and Empty. That gives 24 spoken clips and six controls. The four separate Background slots and the vocabulary slots come later. The repeated names are test material. Keep the initial vocabulary prompt empty until you have reviewed the actual errors.
+Check for five saved recordings in each of Ordinary, Term, Soft, Office and Empty for the short set, or six for the full set. The four separate Background slots and the vocabulary slots come later. The repeated names are test material. Keep the initial vocabulary prompt empty until you have reviewed the actual errors.

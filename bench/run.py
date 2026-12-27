@@ -10,13 +10,13 @@ import subprocess
 import time
 from pathlib import Path
 
-from corpus import MODELS, PATHS, PROJECT, ROOT, digest
+from corpus import MODELS, PATHS, PROJECT, ROOT, digest, slots
 from report import collect, model_table, public_models, report
 from verify import JFK_PCM, check_inputs, check_records, check_run
 
 PACKAGE = "com.whispercppdemo.pttlab"
 POLICIES = ["LIVE", "RELEASE", "AFTER_2S", "AFTER_5S"]
-SETS = dict(A="public", B="personal", C="personal", D="noise", E="vocabulary",
+SETS = dict(A="public", B="personal", C="personal", D="noise", E="vocabulary", short="short",
             F="personal", timing="public", stalls="public", recovery="public", S="public", pilot="public", diagnostic="public", editor_smoke="public")
 EXPECTED = dict(A=216, B=270, C=288, D=486, E=144, F=96, S=6, pilot=18, timing=288)
 
@@ -81,6 +81,26 @@ def apply_settings(blocks, settings):
         for trial in block["trials"]:
             trial.update(settings)
             trial["id"] += "-" + suffix
+
+
+def short_session(clips, seed):
+    """One paced editor trial per personal take, with the regular floating mic settings."""
+    expected = {f"short-{name}" for name in slots("short")}
+    if len(clips) != len(expected) or {c["clip"] for c in clips} != expected:
+        raise ValueError("Expected all 25 short personal takes from groups 1 to 5")
+    order = list(clips)
+    random.Random(seed).shuffle(order)
+    trials = []
+    for clip in order:
+        name = clip["clip"]
+        spoken = clip["condition"] != "empty"
+        if (name != f"short-{clip['bucket']}-{clip['condition']}"
+                or bool(clip["reference"].strip()) != spoken):
+            raise ValueError(f"Check duration group, condition and reference for {name}")
+        trials.append(dict(clip, id=name, stage="F", model="base", path="floating", policy="LIVE",
+                           rms=128, prompt="", repeat=1, paced=True, previews=False,
+                           release_timeout_ms=5000, segment_timeout_ms=10000))
+    return [dict(block="short-floating-base", model="base", sha256=MODELS["base"], trials=trials)]
 
 
 def recovery(clips):
@@ -310,6 +330,11 @@ def main():
     parser.add_argument("--cooldown", type=int, default=10)
     decoder_options(parser)
     args = parser.parse_args()
+    if args.stage == "short":
+        if args.model not in (None, "base") or args.no_fallback or args.release_timeout_ms or args.segment_timeout_ms:
+            parser.error("short uses base and the fixed floating mic settings")
+        args.model = "base"
+        args.run = args.run or "short"
     if args.stage in ("stalls", "timing", "recovery"):
         if args.model not in (None, "base"):
             parser.error("Public tuning stages use base")
@@ -343,7 +368,9 @@ def main():
     if args.stage == "E":
         clips += [c for c in json.loads((ROOT / "personal.json").read_text()) if c["condition"] == "empty"]
     models = [args.model] if args.model else list(MODELS)
-    if args.stage == "recovery":
+    if args.stage == "short":
+        blocks = short_session(clips, args.seed)
+    elif args.stage == "recovery":
         blocks = recovery(clips)
     elif args.stage == "stalls":
         blocks = stalls(clips)
@@ -357,7 +384,8 @@ def main():
     else:
         blocks = schedule(args.stage, clips, args.seed, models,
                           read_prompt(args.prompt), args.policy, args.rms, args.interface)
-    apply_settings(blocks, decoder_settings(args))
+    if args.stage != "short":
+        apply_settings(blocks, decoder_settings(args))
     print(f"{len(blocks)} blocks, {sum(len(b['trials']) for b in blocks)} trials", flush=True)
     check_inputs(clips, models, public=SETS[args.stage] == "public")
     out = ROOT / "runs" / args.run

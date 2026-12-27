@@ -31,7 +31,7 @@ class CollectionActivity : Activity() {
         val text = resources.openRawResource(R.raw.personal_script).bufferedReader().use { it.readText() }
         RecordingScript(root, JSONObject(text))
     }
-    private val slots by lazy {
+    private val allSlots by lazy {
         buildList {
             addAll(script.personal)
             for (track in listOf("room", "fan", "typing", "voices")) add("personal/$track")
@@ -39,6 +39,9 @@ class CollectionActivity : Activity() {
                 add("vocabulary/$i-$kind")
         }
     }
+    private lateinit var shortSet: CheckBox
+    private val personal get() = if (shortSet.isChecked) script.shortPersonal else script.personal
+    private val slots get() = if (shortSet.isChecked) script.shortPersonal else allSlots
     private lateinit var slot: Spinner
     private lateinit var next: Button
     private lateinit var progress: TextView
@@ -90,18 +93,31 @@ class CollectionActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         progress = header.label("", 15f)
+        val preferences = getPreferences(MODE_PRIVATE)
+        shortSet = CheckBox(this).apply {
+            text = "Short set · 25 takes up to 60 s"
+            isChecked = state?.getBoolean("short_set")
+                ?: intent.getBooleanExtra("short_set", preferences.getBoolean("short_set", false))
+            body.addView(this)
+        }
         val navigation = row()
-        slot = Spinner(this).apply {
-            adapter = ArrayAdapter(this@CollectionActivity, android.R.layout.simple_spinner_dropdown_item,
+        slot = Spinner(this)
+        navigation.addView(slot, LinearLayout.LayoutParams(0, -2, 1f))
+        fun selectSet(previous: String?) {
+            preferences.edit().putBoolean("short_set", shortSet.isChecked).apply()
+            slot.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
                 slots.map { id ->
                     val i = id.substringAfter('/').substringBefore('-').toIntOrNull()
                     if (i == null) "Background · ${id.substringAfter('/')}"
                     else "${id.substringAfterLast('-').replaceFirstChar(Char::uppercase)} · ${targets[i-1]} s"
                 })
-            navigation.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
-            val resume = state?.getString("slot")?.takeIf { it in slots }
-                ?: script.personal.firstOrNull { !script.saved(it) }
-            setSelection(slots.indexOf(resume).coerceAtLeast(0))
+            val resume = previous?.takeIf { it in slots } ?: personal.firstOrNull { !script.saved(it) }
+            slot.setSelection(slots.indexOf(resume).coerceAtLeast(0))
+        }
+        selectSet(state?.getString("slot"))
+        shortSet.setOnCheckedChangeListener { _, _ ->
+            selectSet(null)
+            refresh()
         }
         next = Button(this).apply {
             isAllCaps = false
@@ -177,6 +193,7 @@ class CollectionActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("slot", key)
+        outState.putBoolean("short_set", shortSet.isChecked)
         super.onSaveInstanceState(outState)
     }
 
@@ -186,8 +203,8 @@ class CollectionActivity : Activity() {
         val seconds = ((file.length() - 44).coerceAtLeast(0)) / (2.0 * SAMPLE_RATE)
         val actual = 1 + listOf(2, 5, 15, 30).count { seconds >= it } + if (seconds > 60) 1 else 0
         val valid = seconds > 0 && (group == null || group == actual)
-        progress.text = "${script.personal.count(script::saved)} / ${script.personal.size} saved"
-        progress.visibility = if (key in script.personal) View.VISIBLE else View.GONE
+        progress.text = "${personal.count(script::saved)} / ${personal.size} saved"
+        progress.visibility = if (key in personal) View.VISIBLE else View.GONE
         cue.text = script.cue(key)
         caption.text = if (pending == null) "Reference · tap to edit" else "Check the wording against your recording."
         caption.visibility = if (spoken) View.VISIBLE else View.GONE
@@ -196,6 +213,7 @@ class CollectionActivity : Activity() {
         words.visibility = if (spoken) View.VISIBLE else View.GONE
         reading.scrollTo(0, 0)
         slot.isEnabled = pending == null
+        shortSet.isEnabled = pending == null
         next.isEnabled = pending == null && slot.selectedItemPosition < slots.lastIndex
         play.isEnabled = file.exists()
         record.text = "Record"
@@ -225,6 +243,7 @@ class CollectionActivity : Activity() {
         val temp = File.createTempFile("take", ".wav", cacheDir)
         val current = Recorder()
         recorder = current
+        shortSet.isEnabled = false
         slot.isEnabled = false
         next.isEnabled = false
         play.isEnabled = false

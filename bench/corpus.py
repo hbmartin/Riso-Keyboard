@@ -30,6 +30,8 @@ KINDS = {"personal": ("ordinary", "term", "soft", "office", "empty"),
 
 
 def slots(which):
+    if which == "short":
+        return [name for name in slots("personal") if not name.startswith("6-")]
     return [f"{group}-{kind}" for group in range(1, 7) for kind in KINDS[which]]
 
 
@@ -240,8 +242,8 @@ def acoustic():
 
 if __name__ == "__main__":
     os.umask(0o077)
-    options = {"public": public, "personal": lambda: personal("personal"),
+    options = {"public": public, "personal": lambda: personal("personal"), "short": lambda: personal("short"),
                "noise": acoustic, "vocabulary": lambda: personal("vocabulary")}
     if len(sys.argv) != 2 or sys.argv[1] not in options:
-        raise SystemExit("Usage: python3 bench/corpus.py public|personal|noise|vocabulary")
+        raise SystemExit("Usage: python3 bench/corpus.py public|personal|short|noise|vocabulary")
     options[sys.argv[1]]()
