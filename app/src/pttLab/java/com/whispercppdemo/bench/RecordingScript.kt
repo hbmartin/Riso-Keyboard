@@ -11,6 +11,7 @@ internal class RecordingScript(private val root: File, private val prompts: JSON
             add("personal/$i-$kind")
         for (i in 1..6) add("personal/$i-office")
     }
+    val shortPersonal = personal.filterNot { it.startsWith("personal/6-") }
 
     fun saved(key: String): Boolean = root.resolve("$key.wav").isFile &&
         (key.endsWith("-empty") || root.resolve("$key.txt").isFile)

@@ -39,6 +39,8 @@ Each run writes `summary.md` under `.ptt-lab/runs/<name>/`. Keep the original No
 
 ## Personal and email trials
 
+For a single pass through 25 personal clips up to 60 seconds, follow the [short set instructions](README.md#short-set-for-one-pass-on-the-note). The longer protocol below is independent.
+
 Follow the [recording instructions](README.md#collect-the-personal-recordings) for home and office. After importing takes and preparing the personal corpus, run the following with the same APKs.
 
 ```sh

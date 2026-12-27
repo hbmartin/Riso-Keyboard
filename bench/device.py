@@ -29,7 +29,8 @@ def configure(device, args):
 def pull(device, which):
     folder = ROOT / which
     folder.mkdir(parents=True, exist_ok=True)
-    path = "files/ptt/recordings/" + which + "/"
+    source = "personal" if which == "short" else which
+    path = "files/ptt/recordings/" + source + "/"
     remote = set(device.private("ls", "-1", path).decode().splitlines())
     names = slots(which)
     refs = folder / "references.csv"
@@ -85,10 +86,11 @@ def interruptions(device, args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("configure", "pull", "G"))
+    p.add_argument("action", choices=("configure", "record", "pull", "G"))
     p.add_argument("--serial", required=True)
+    p.add_argument("--install", action="store_true", help="Update the lab APKs before opening the recorder")
     p.add_argument("--run", default="study")
-    p.add_argument("--set", choices=("personal", "vocabulary"), default="personal")
+    p.add_argument("--set", choices=("personal", "short", "vocabulary"), default="personal")
     p.add_argument("--model", choices=MODELS, default="base")
     p.add_argument("--policy", choices=POLICIES, default="AFTER_2S")
     p.add_argument("--rms", choices=(64, 128, 256), type=int, default=128)
@@ -98,8 +100,19 @@ def main():
     args = p.parse_args()
     if not re.fullmatch("[a-zA-Z0-9_-]+", args.run):
         p.error("Use a simple run name")
+    if args.install and args.action != "record":
+        p.error("--install is for record only")
     device = Device(args.serial)
-    if args.action == "configure":
+    if args.action == "record":
+        if args.set == "vocabulary":
+            p.error("Open the full personal checklist to select vocabulary slots")
+        if args.install:
+            device.install()
+        result = device.adb("shell", "am", "start", "-W", "-n",
+                            PACKAGE + "/com.whispercppdemo.bench.CollectionActivity",
+                            "--ez", "short_set", "true" if args.set == "short" else "false")
+        print(result.decode().strip())
+    elif args.action == "configure":
         configure(device, args)
     elif args.action == "pull":
         pull(device, args.set)

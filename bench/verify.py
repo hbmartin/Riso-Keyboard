@@ -91,12 +91,12 @@ def check_records(folder, block):
                 or event.get("consumed_samples", -1) != trial["samples"] - remaining
                 or (remaining and not interrupted)):
             raise ValueError(f"{uid}: incomplete audio")
-        if uid.startswith("recovery-"):
+        if uid.startswith(("recovery-", "short-")):
             committed = bool(output["text"])
             if (event.get("commits") != int(committed) or event.get("commit_accepted") != committed
                     or event.get("editor_matches") is not True or event.get("ready") is not True
                     or (trial["clip"] == "public-1-1" and not committed)):
-                raise ValueError(f"{uid}: recovery left an incorrect field or failed the next hold")
+                raise ValueError(f"{uid}: incorrect field, commit count or editor state")
         total = previous = 0
         for call in event["calls"]:
             start, end = call["start_ms"], call["end_ms"]

@@ -35,6 +35,15 @@ class RecordingScriptTest {
         assertTrue(temp.root.listFiles()!!.isEmpty())
     }
 
+    @Test fun shortSetUsesExistingTakesAndSkipsTheLongGroup() {
+        val short = script.shortPersonal
+        assertEquals(25, short.distinct().size)
+        assertEquals(script.personal.take(20) + script.personal.takeLast(6).take(5), short)
+        assertEquals("personal/5-office", short.last())
+        assertTrue(short.none { it.contains("/6-") })
+        assertTrue(short.all { it.endsWith("-empty") || script.wording(it).isNotBlank() })
+    }
+
     @Test fun correctionsOverrideTheScriptAndSoftInheritsOnlyUntilSaved() {
         val dir = temp.newFolder("personal")
         dir.resolve("1-ordinary.txt").writeText("See you.")

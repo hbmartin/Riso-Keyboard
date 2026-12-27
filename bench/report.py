@@ -185,7 +185,7 @@ def collect(root, *, save=True, selected=None):
             writer.writerows(blind[k] for k in new)
     recurring = defaultdict(set)
     for r in rows:
-        if r["stage"] == "B" and r["first"] and not r["silent"]:
+        if (r["stage"] == "B" or r["id"].startswith("short-")) and r["first"] and not r["silent"]:
             missed = annotations.get(r["key"], {}).get("missed_terms", "")
             for term in missed.split(","):
                 if term.strip():
@@ -421,6 +421,12 @@ def report(root):
             title.append(f"- {r['clip']} · {r['model']} · {r['consecutive_repeats']} consecutive "
                          f"copies · review key `{r['key']}`")
     title.extend(["", "### Coverage and limitations", ""])
+    short = [r for r in rows if r["id"].startswith("short-")]
+    if short:
+        totals = summary(short)
+        title.append(f"- Short set · {len(short)}/25 personal trials. "
+                     f"Missed speech {totals['missed']}, empty holds with text {totals['false_text']}. "
+                     "Insertion is measured in a controlled Android editor. Email display timing is unmeasured.")
     if any(r.get("timed_out") for r in rows):
         title.append("- Timeouts count as failed attempts. WER includes missing words. "
                      "Recovery timings include the interrupted attempts.")

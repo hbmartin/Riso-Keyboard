@@ -74,6 +74,31 @@ Keep power and display settings consistent. Each block requests a partial wake l
 
 ## Collect the personal recordings
 
+### Short set for one pass on the Note
+
+This option uses the first five duration groups in the [recording script](PHASE3.md). It has **25 takes** and about **6 minutes 50 seconds of audio** at the suggested pace. Record 20 at home, then five at the office. Each group includes four spoken messages and one empty hold. The short set omits all takes over 60 seconds, background tracks and vocabulary slots.
+
+After [building the lab APKs](#set-up-once), connect the unlocked Note and open the recorder. This updates the lab in place and leaves recording stopped.
+
+```sh
+python3 bench/device.py record --set short --serial "$NOTE" --install
+```
+
+Check that **Short set** is selected. Follow the on-screen wording and the [recording instructions](PHASE3.md#before-the-first-take). A take saved in either checklist is available in both. The recorder remembers the setting and resumes at the first unfinished slot.
+
+Once the counter reads **25 / 25 saved**, keep the Note awake and run the following commands. Use a fresh run name for a new set of recordings.
+
+```sh
+python3 bench/device.py pull --set short --serial "$NOTE"
+python3 bench/corpus.py short
+python3 bench/run.py short --serial "$NOTE" --run note-short
+python3 bench/run.py short --verify --run note-short
+```
+
+The single shuffled block uses the [Note base settings](BASE.md) with LIVE, RMS 128, normal fallback, no previews or prompt, a 5 s release deadline for holds under 5 s and a 10 s limit per call. Each clip runs once in the floating path of the controlled Android editor (stage F), including quiet and empty holds. Check `.ptt-lab/runs/note-short/summary.md` for missed speech, false text and release-to-editor timing. Use `review.csv` to mark corrections and meaning changes. Visible insertion in email remains a separate live check.
+
+### Full recording set
+
 Open **PTT Lab recordings** on the Note. The [Phase 3 script](PHASE3.md) is built in. The recorder starts at the first unfinished slot and shows 24 home takes followed by six office takes. Use **Next** or the slot menu to move between them.
 
 Tap **Record**, allow microphone access and tap again if prompted. Read the displayed email, then tap **Stop** and **Listen**. If you said the words as shown, tap **Save recording**. Otherwise edit the reference to match the audio before saving. A saved clip changes only when you explicitly replace it. Use **Save wording** to correct a saved reference without replacing the audio. Switching apps while recording discards the current take. Retry any take outside its duration range.
