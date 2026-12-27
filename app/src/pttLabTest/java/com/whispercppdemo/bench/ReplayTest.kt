@@ -52,14 +52,45 @@ class ReplayTest {
         val lock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhisperLab:replay")
         lock.acquire(2L * 60 * 60 * 1000)
         try {
-            runBlock()
+            val plan = JSONObject(File(root, "block.json").readText())
+            val token = plan.getString("attempt")
+            fun status(message: String) {
+                val temp = File(root, "status.tmp")
+                temp.writeText(message)
+                check(temp.renameTo(File(root, "status")))
+            }
+            // am instrument can lose its USB connection while the Note keeps working.
+            // Publish completion only after the output streams and model are closed.
+            status("running $token ${Process.myPid()}")
+            try {
+                runBlock(plan)
+                status("done $token")
+            } catch (failure: Throwable) {
+                status("failed $token")
+                throw failure
+            }
         } finally {
             if (lock.isHeld) lock.release()
         }
     }
 
-    private suspend fun runBlock() {
-        val plan = JSONObject(File(root, "block.json").readText())
+    private suspend fun coolBetweenTrials(metrics: JSONObject) {
+        if (Build.VERSION.SDK_INT < 29) return
+        val initial = power.currentThermalStatus
+        metrics.put("cooldown_ms", 0)
+        if (initial >= PowerManager.THERMAL_STATUS_MODERATE) {
+            val start = now()
+            while (power.currentThermalStatus > PowerManager.THERMAL_STATUS_LIGHT) {
+                check(millis(now() - start) < 15 * 60_000) { "Thermal cooldown timed out" }
+                delay(15_000)
+            }
+            metrics.put("thermal_before_cooldown", initial)
+                .put("cooldown_ms", millis(now() - start))
+        }
+        metrics.put("thermal", power.currentThermalStatus)
+    }
+
+    private suspend fun runBlock(plan: JSONObject) {
         val model = File(root, plan.getString("model") + ".bin")
         val checksum = model.hash()
         check(checksum == plan.getString("sha256")) { "Model checksum mismatch" }
@@ -73,6 +104,7 @@ class ReplayTest {
             val warm = now()
             val words = ctx.transcribeData(samples, printTimestamp = false, live = true)
             val meta = JSONObject().put("block", plan.getString("block"))
+                .put("attempt", plan.getString("attempt"))
                 .put("device", Build.MODEL).put("sdk", Build.VERSION.SDK_INT)
                 .put("threads", WhisperCpuConfig.preferredThreadCount)
                 .put("model", plan.getString("model")).put("sha256", checksum)
@@ -90,10 +122,10 @@ class ReplayTest {
                 check(clip.hash() == trial.getString("audio_sha256"))
                 val data = clip.pcm()
                 check(data.size == trial.getInt("samples"))
-                val sleepStart = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis()
                 val metrics = JSONObject().put("id", id).put("block", plan.getString("block"))
                     .put("samples", data.size)
-                if (Build.VERSION.SDK_INT >= 29) metrics.put("thermal", power.currentThermalStatus)
+                coolBetweenTrials(metrics)
+                val sleepStart = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis()
                 val result = try {
                     val editor = trial.getString("stage") == "F"
                     if (editor && probe == null) probe = EditorProbe()
