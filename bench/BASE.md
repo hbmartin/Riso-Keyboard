@@ -1,5 +1,7 @@
 # Base tuning and recovery on the Note
 
+The [Note Air4 C public results](NOTE_BASE.md) support keeping LIVE and normal fallback for the first personal trials. The full protocol below includes the long recording and the second timing pass that were excluded from that comparison.
+
 The regular app keeps `base` warm, decodes in English and skips optional previews. The test build retains `LIVE`, RMS 128, no prompt and normal temperature fallback. **Provisional safeguards** limit short holds (under five seconds) to five seconds of decoding after release and each native call to ten seconds. The earlier Note run included a useful 9.46 s segment on `public-6-4`. A five-second limit on every segment would discard its ending. The release deadline can shorten a call already in progress. Native cancellation is cooperative, so measure the delay between the deadline and the worker becoming free.
 
 ## Public runs
@@ -62,7 +64,7 @@ Check the 24 editor replays and 20 interruption cases. Complete the nine floatin
 
 ## Implementation check on Android 13
 
-These checks used an arm64 emulator with two decoder threads. They establish functional behavior on this build. The Note's six-thread measurements and e-ink timings need a separate run.
+These checks used an arm64 emulator with two decoder threads. The [six-thread Note run](NOTE_BASE.md) measures the same build on hardware. Visible e-ink insertion still needs a live email test.
 
 | Check | Result |
 |---|---|

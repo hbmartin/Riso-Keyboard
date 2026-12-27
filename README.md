@@ -11,7 +11,7 @@ Keep this Android project inside the full whisper.cpp source tree. Use the [lab 
   :app:assembleRelease :app:testDebugUnitTest
 ```
 
-This project's release variant uses the local debug signing key for device testing. See [Base tuning and recovery](bench/BASE.md) for the Note measurements still needed before adopting defaults.
+This project's release variant uses the local debug signing key for device testing. See the [Note Air4 C results](bench/NOTE_BASE.md) for the speed and accuracy tradeoffs and [Base tuning and recovery](bench/BASE.md) for the remaining personal and email checks.
 
 ## Floating push to talk
 
