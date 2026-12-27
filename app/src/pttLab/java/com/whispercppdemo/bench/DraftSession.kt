@@ -57,7 +57,7 @@ internal class DraftSession(
 
     fun finish(value: String): Boolean {
         if (state != State.RELEASED) return false
-        val text = value.asPhrase()
+        val text = if (display == Display.FLOATING) value else value.asPhrase()
         if (text.isBlank()) {
             cancel()
             return false

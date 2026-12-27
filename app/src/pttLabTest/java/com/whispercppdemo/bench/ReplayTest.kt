@@ -234,6 +234,7 @@ private class Replay(
             }
             val end = now()
             metrics.put("outcome", result.outcome.name).put("previews", settings.previews)
+                .put("verbatim", settings.verbatim)
                 .put("no_fallback", settings.noFallback).put("repeated_segments", repetitionCount)
             if (paced && release == 0L) {
                 // Capture stopped on an interruption. Wait for the scripted finger-up
@@ -258,7 +259,7 @@ private class Replay(
             } else {
                 metrics.remove("first_draft_ms")
             }
-            val finalText = result.text.asPhrase()
+            val finalText = if (settings.verbatim) result.text.ifBlank { "" } else result.text.asPhrase()
             probe?.finish(finalText, metrics)
             if (paced) metrics.put("release_to_ready_ms", millis(now() - release))
             return finalText

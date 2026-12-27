@@ -98,7 +98,7 @@ def short_session(clips, seed):
                 or bool(clip["reference"].strip()) != spoken):
             raise ValueError(f"Check duration group, condition and reference for {name}")
         trials.append(dict(clip, id=name, stage="F", model="base", path="floating", policy="LIVE",
-                           rms=128, prompt="", repeat=1, paced=True, previews=False,
+                           rms=128, prompt="", repeat=1, paced=True, previews=False, verbatim=True,
                            release_timeout_ms=5000, segment_timeout_ms=10000))
     return [dict(block="short-floating-base", model="base", sha256=MODELS["base"], trials=trials)]
 
