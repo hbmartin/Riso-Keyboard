@@ -111,8 +111,12 @@ internal class MicUndo(
 
     fun committed(editor: UndoEditor, text: String) {
         val change = before?.afterInserting(text)
+        // canInsert verified the caret, but Android can report the collapse after the commit.
+        // Keep only the remaining highlight-to-caret transition for this offer.
+        val collapse = if (awaitingCollapse != null) delayedEchoes else null
         clear()
         if (change == null) return
+        delayedEchoes = collapse
         edit = change
         expiry = scope.launch {
             delay(offerMs)
@@ -196,11 +200,11 @@ internal class MicUndo(
                     }
                 } finally {
                     val sentSelection = restored || active.echoes.cleanupCaret != null
+                    attempt = null
+                    clear()
                     if (sentSelection && !active.selectionMoved && !active.editorChanged) {
                         delayedEchoes = active.echoes
                     }
-                    attempt = null
-                    clear()
                     redraw()
                 }
             }
@@ -237,7 +241,7 @@ internal class MicUndo(
     }
 
     fun clear() {
-        if (recording) delayedEchoes = null
+        if (recording || edit != null) delayedEchoes = null
         awaitingCollapse = null
         recording = false
         read?.cancel()

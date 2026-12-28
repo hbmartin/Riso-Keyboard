@@ -719,6 +719,82 @@ class MicUndoTest {
         assertFalse(undo.selectionChanged(2, 8, 8, 8))
     }
 
+    private suspend fun CoroutineScope.commitBeforeCollapse(
+        editor: FakeEditor, verification: PausedRead? = null
+    ): MicUndo {
+        val undo = cleanupAfterTap(editor)
+        undo.prepare(editor).join()
+        assertTrue(undo.selectionChanged(1, 1, 2, 8))
+        assertTrue(undo.canInsert(editor))
+        editor.commit("!")
+        if (verification != null) editor.answer = { verification.pause(); it }
+        undo.committed(editor, "!")
+        if (verification == null) settle { undo.visible }
+        return undo
+    }
+
+    @Test fun lateCleanupCollapsePreservesUndoForTheNewInsertion() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = commitBeforeCollapse(editor)
+        undo.selectionChanged(2, 8, 8, 8)
+        assertTrue(undo.visible)
+        undo.selectionChanged(8, 8, 9, 9)
+        assertTrue(undo.visible)
+
+        undo.undo(editor)
+        settle { !undo.busy }
+        assertEquals("Hi there", editor.text)
+        assertEquals(8 to 8, editor.selection)
+    }
+
+    @Test fun lateCleanupCollapseDoesNotCancelVerificationOfTheNewInsertion() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val verification = PausedRead()
+        val undo = commitBeforeCollapse(editor, verification)
+        verification.whilePaused { assertTrue(undo.selectionChanged(2, 8, 8, 8)) }
+        settle { undo.visible }
+        undo.clear()
+    }
+
+    @Test fun movingFromTheNewCaretToTheCleanupCaretDismissesUndo() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = commitBeforeCollapse(editor)
+        editor.selection = 8 to 8
+        undo.selectionChanged(9, 9, 8, 8)
+        assertFalse(undo.visible)
+    }
+
+    @Test fun separateOrBatchedCollapseConsumesTheExpectationOnce() = runBlocking {
+        for (end in listOf(8, 9)) {
+            val editor = FakeEditor("Hi")
+            val undo = commitBeforeCollapse(editor)
+            undo.selectionChanged(2, 8, end, end)
+            assertTrue(undo.visible)
+            undo.selectionChanged(2, 8, 8, 8)
+            assertFalse(undo.visible)
+        }
+    }
+
+    @Test fun aHighlightFirstReportedAfterCommitStillDismissesUndo() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = cleanupAfterTap(editor)
+        undo.prepare(editor).join()
+        assertTrue(undo.canInsert(editor))
+        editor.commit("!")
+        undo.committed(editor, "!")
+        settle { undo.visible }
+        undo.selectionChanged(1, 1, 2, 8)
+        assertFalse(undo.visible)
+    }
+
+    @Test fun unreportedCollapseDoesNotCarryIntoAnotherRecording() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = commitBeforeCollapse(editor)
+        editor.selection = 8 to 8
+        undo.prepare(editor).join()
+        assertFalse(undo.selectionChanged(2, 8, 8, 8))
+    }
+
     @Test fun fieldChangeInvalidatesAPendingInsertionCheck() = runBlocking {
         val editor = FakeEditor("Hi")
         val undo = cleanupAfterTap(editor)
