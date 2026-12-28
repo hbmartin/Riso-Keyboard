@@ -12,6 +12,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** A small window around the cursor. All indices are UTF-16, as in InputConnection. */
 internal data class EditorSlice(val text: String, val offset: Int, val start: Int, val end: Int) {
@@ -40,6 +41,12 @@ internal data class MicEdit(val expected: EditorSlice, val from: Int, val replac
         start = selected.start + replaced.length,
         end = selected.start + replaced.length
     )
+
+    // Autocorrection outside the selection is harmless for cleanup, but not for restoration.
+    fun stillHighlighted(now: EditorSlice): Boolean =
+        now.offset >= 0 && now.start >= 0 && now.end <= now.text.length &&
+            now.start == from - now.offset && now.end == caret - now.offset &&
+            now.text.regionMatches(now.start, selected.text, selected.start, length)
 }
 
 /** Undo's editor calls. A read and a subsequent edit are separate editor operations. */
@@ -69,6 +76,7 @@ internal class ConnectionEditor(private val connection: AccessibilityInputConnec
 internal class MicUndo(
     private val scope: CoroutineScope,
     private val offerMs: Long = UNDO_MS,
+    private val nanoTime: () -> Long = System::nanoTime,
     private val redraw: () -> Unit
 ) {
     private var read: Job? = null
@@ -77,6 +85,7 @@ internal class MicUndo(
     private var edit: MicEdit? = null
     private var attempt: Attempt? = null
     private var delayedEchoes: SelectionEchoes? = null
+    private var recording = false
     val busy: Boolean get() = attempt != null
     var visible = false
         private set
@@ -87,6 +96,7 @@ internal class MicUndo(
 
     fun prepare(editor: UndoEditor): Job {
         clear()
+        recording = true
         return scope.launch { before = snapshot(editor) }.also { read = it }
     }
 
@@ -107,25 +117,22 @@ internal class MicUndo(
         }
     }
 
-    /** Returns true for selection updates produced by Undo, including delayed editor callbacks. */
+    /** True if the service can keep recording. Also receive updates with identical coordinates. */
     fun selectionChanged(oldStart: Int, oldEnd: Int, start: Int, end: Int): Boolean {
         val previous = Selection(oldStart, oldEnd)
         val next = Selection(start, end)
-        val active = attempt
-        if (active != null) {
-            if (active.echoes.accept(previous, next)) {
-                active.echoed = true
-                return true
-            }
-            // The dictation's own caret update can arrive after Undo was tapped, even after the
-            // highlight was requested. Until an echo arrives the editor is still expected there.
-            if (!active.echoed && next == active.initialCaret) return true
-            active.selectionMoved = true
-            active.movedTo = next
-            active.cancel()
-            return false
+        attempt?.let { return it.onSelection(previous, next) }
+        if (previous == next) return true // Ordinary composing-region update.
+        val pending = delayedEchoes
+        if (pending != null && pending.accept(previous, next)) {
+            val caret = pending.cleanupCaret
+            if (!recording || caret == null) return true
+            delayedEchoes = null
+            // Only a snapshot completed before this callback can establish where the take began.
+            val initial = before ?: return false
+            return next == caret && initial.offset >= 0 && initial.start in 0..initial.text.length &&
+                initial.start == initial.end && initial.start == caret.start - initial.offset
         }
-        if (delayedEchoes?.accept(previous, next) == true) return true
         delayedEchoes = null
         val change = edit
         if (change != null && next != Selection(change.caret, change.caret)) clear()
@@ -145,18 +152,19 @@ internal class MicUndo(
             var restored = false
             try {
                 if (snapshot(editor, change.length) != change.expected) return@launch
-                active.selectionRequested = true
+                active.phase = Phase.HIGHLIGHT
                 active.echoes.expect(active.highlight)
                 editor.select(change.from, change.caret)
                 // Keep the final read and request together to avoid a dispatcher hop between them.
                 // The editor can still change locally before it applies this separate command.
                 restored = withContext(Dispatchers.IO) {
-                    if (editor.read(EditorSlice.CONTEXT, EditorSlice.CONTEXT) != change.selected ||
-                        !isActive || active.cancelled.get()) return@withContext false
+                    val revision = active.verifyHighlight(editor, change) ?: return@withContext false
                     active.echoes.expect(active.restoredCaret)
+                    if (!isActive || !active.current(revision)) return@withContext false
                     editor.commit(change.replaced)
+                    val afterCommit = active.revision.get()
                     val result = editor.read(EditorSlice.CONTEXT + change.replaced.length, EditorSlice.CONTEXT)
-                    if (result != change.restored || !isActive || active.cancelled.get()) return@withContext false
+                    if (result != change.restored || !isActive || !active.current(afterCommit)) return@withContext false
                     if (change.replaced.isNotEmpty()) {
                         active.echoes.expect(Selection(change.from, active.restoredCaret.end))
                         editor.select(change.from, active.restoredCaret.end)
@@ -165,11 +173,14 @@ internal class MicUndo(
                 }
             } finally {
                 try {
-                    if (active.selectionRequested && !restored) withContext(NonCancellable) {
+                    if (active.phase == Phase.HIGHLIGHT && !restored) withContext(NonCancellable) {
                         unselect(editor, change, active)
                     }
                 } finally {
-                    if (!active.selectionMoved && !active.editorChanged) delayedEchoes = active.echoes
+                    val sentSelection = restored || active.echoes.cleanupCaret != null
+                    if (sentSelection && !active.selectionMoved && !active.editorChanged) {
+                        delayedEchoes = active.echoes
+                    }
                     attempt = null
                     clear()
                     redraw()
@@ -180,21 +191,21 @@ internal class MicUndo(
 
     /** The next key would replace a selected insertion. Leave a cursor that has moved elsewhere alone. */
     private suspend fun unselect(editor: UndoEditor, change: MicEdit, active: Attempt) {
-        repeat(CLEANUP_READS) {
+        active.phase = Phase.CLEANUP
+        val started = nanoTime()
+        repeat(CLEANUP_READS) { index ->
             if (active.editorChanged) return
-            // A move reported before this read can predate the editor applying the highlight, so only
-            // the read can tell where the cursor is. A move reported during it makes the read stale.
-            active.movedTo = null
+            // The deadline limits retries. An already running editor call can still finish.
+            if (index > 0 && nanoTime() - started >= CLEANUP_WINDOW_NS) return
+            val revision = active.revision.get()
             val now = snapshot(editor)
             if (active.editorChanged) return
-            val stale = active.movedTo.let { it != null && it != active.highlight }
-            // A timeout cannot establish where the cursor is either. Ask again; never collapse blind.
-            if (now == null || stale) return@repeat
-            // Nor can an unknown offset.
-            if (now.offset >= 0 && Selection(now.offset + now.start, now.offset + now.end) == active.highlight) {
-                active.echoes.expect(active.initialCaret)
-                editor.select(change.caret, change.caret)
-            }
+            if (now == null || active.revision.get() != revision) return@repeat
+            if (!change.stillHighlighted(now)) return
+            // A tap may have preceded the highlight. Android may combine that highlight and
+            // this collapse into a single update from the last reported position.
+            active.expectCollapse()
+            editor.select(change.caret, change.caret)
             return
         }
     }
@@ -206,6 +217,8 @@ internal class MicUndo(
     }
 
     fun clear() {
+        if (recording) delayedEchoes = null
+        recording = false
         read?.cancel()
         expiry?.cancel()
         attempt?.cancel()
@@ -220,21 +233,62 @@ internal class MicUndo(
     }
 
     private data class Selection(val start: Int, val end: Int)
+    private enum class Phase { PREFLIGHT, HIGHLIGHT, CLEANUP }
 
     private class Attempt(change: MicEdit) {
-        val cancelled = AtomicBoolean()
-        val initialCaret = Selection(change.caret, change.caret)
+        private val cancelled = AtomicBoolean()
+        private val initialCaret = Selection(change.caret, change.caret)
         val highlight = Selection(change.from, change.caret)
         val restoredCaret = Selection(change.from + change.replaced.length, change.from + change.replaced.length)
-        val echoes = SelectionEchoes(initialCaret)
+        var echoes = SelectionEchoes(initialCaret)
+            private set
+        private var lastReported = initialCaret
+        val revision = AtomicInteger()
+        var phase = Phase.PREFLIGHT
         var job: Job? = null
-        var selectionRequested = false
         var selectionMoved = false
+            private set
         var editorChanged = false
-        /** True once the editor has reported one of Undo's own selections. */
-        var echoed = false
-        /** Where the latest selection update that was not Undo's own put the cursor. */
-        var movedTo: Selection? = null
+        private var echoed = false
+
+        fun onSelection(previous: Selection, next: Selection): Boolean {
+            lastReported = next
+            val expected = echoes.accept(previous, next)
+            // Even an expected highlight can land after cleanup captured a different selection.
+            if (!expected || phase == Phase.CLEANUP) revision.incrementAndGet()
+            if (expected) {
+                echoed = true
+                return true
+            }
+            // Accessibility can report the old end twice. A real collapse can look like
+            // a no-op or a delayed dictation callback. Require a fresh read in either case.
+            if (previous == next || (!echoed && previous != highlight && next == initialCaret)) return true
+            selectionMoved = true
+            cancel()
+            return false
+        }
+
+        fun expectCollapse() {
+            echoes = SelectionEchoes(lastReported, cleanupCaret = initialCaret).apply {
+                expect(highlight)
+                expect(initialCaret)
+            }
+            selectionMoved = false
+        }
+
+        fun current(version: Int) = !cancelled.get() && revision.get() == version
+
+        /** Retry a stale read once. The replacement itself must only be sent once. */
+        fun verifyHighlight(editor: UndoEditor, change: MicEdit): Int? {
+            repeat(2) {
+                if (cancelled.get()) return null
+                val version = revision.get()
+                val selected = editor.read(EditorSlice.CONTEXT, EditorSlice.CONTEXT)
+                if (cancelled.get()) return null
+                if (revision.get() == version) return version.takeIf { selected == change.selected }
+            }
+            return null
+        }
 
         fun cancel() {
             cancelled.set(true)
@@ -243,7 +297,7 @@ internal class MicUndo(
     }
 
     /** Android can skip intermediate selections when it batches callbacks. */
-    private class SelectionEchoes(initial: Selection) {
+    private class SelectionEchoes(initial: Selection, val cleanupCaret: Selection? = null) {
         private val positions = mutableListOf(initial)
 
         @Synchronized
@@ -263,5 +317,6 @@ internal class MicUndo(
     companion object {
         const val UNDO_MS = 5000L
         private const val CLEANUP_READS = 3
+        private const val CLEANUP_WINDOW_NS = 1_000_000_000L
     }
 }
