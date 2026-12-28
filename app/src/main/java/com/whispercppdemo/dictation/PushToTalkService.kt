@@ -294,6 +294,12 @@ class PushToTalkService : AccessibilityService() {
                         }
                     )
                 }
+                // A split Undo notification may still be waiting for its collapse. Check
+                // before claiming the result so eligibility is evaluated after any suspension.
+                if (result.text.isNotBlank() && !undo.canInsert(undoEditor)) {
+                    cancelDictation("selection_changed")
+                    return@launch
+                }
                 outcome = result.outcome
                 val eligible = session === hold && requested && unlocked &&
                     FloatingMicSettings.hasMicrophone(this@PushToTalkService) &&
