@@ -1,5 +1,6 @@
 package com.whispercppdemo.dictation
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -328,9 +329,328 @@ class MicUndoTest {
         assertEquals(listOf(2 to 8), editor.selections)
     }
 
+    @Test fun returningToDictationEndInvalidatesTheCapturedHighlight() = runBlocking {
+        verifyCaretMoveDuringRead(5 to 13)
+    }
+
+    @Test fun batchedReturnToDictationEndInvalidatesTheCapturedHighlight() = runBlocking {
+        // The last reported selection ended at 9. Neither intermediate update was delivered.
+        verifyCaretMoveDuringRead(9 to 9)
+    }
+
+    @Test fun identicalReportedEndpointsCanHideACollapse() = runBlocking {
+        // Accessibility may pass the old selection end for both old coordinates.
+        verifyCaretMoveDuringRead(13 to 13)
+    }
+
+    private suspend fun CoroutineScope.verifyCaretMoveDuringRead(previous: Pair<Int, Int>) {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Benedict")
+        val verification = PausedRead()
+        editor.replacement = { error("Unexpected write at the new cursor") }
+        editor.answer = { slice ->
+            if (slice.start != slice.end) verification.pause()
+            slice
+        }
+
+        undo.undo(editor)
+        verification.whilePaused {
+            editor.selection = 13 to 13
+            undo.selectionChanged(previous.first, previous.second, 13, 13)
+        }
+        settle { !undo.busy }
+
+        assertEquals("Meet Benedict today", editor.text)
+        assertEquals(13 to 13, editor.selection)
+    }
+
+    @Test fun lateDictationCallbackDuringVerificationRechecksThenWritesOnce() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Benedict")
+        val verification = PausedRead()
+        var selectedReads = 0
+        val writes = mutableListOf<String>()
+        editor.answer = { slice ->
+            if (slice.start != slice.end && ++selectedReads == 1) verification.pause()
+            slice
+        }
+        editor.replacement = { writes.add(it); it }
+
+        undo.undo(editor)
+        verification.whilePaused { undo.selectionChanged(9, 9, 13, 13) }
+        settle { !undo.busy }
+
+        assertEquals(2, selectedReads)
+        assertEquals(listOf("Anna"), writes)
+        assertEquals("Meet Anna today", editor.text)
+        assertEquals(5 to 9, editor.selection)
+    }
+
+    @Test fun anotherAmbiguousUpdateDuringTheRetryCancelsTheWrite() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Benedict")
+        val first = PausedRead()
+        val retry = PausedRead()
+        var selectedReads = 0
+        editor.answer = { slice ->
+            if (slice.start != slice.end) when (++selectedReads) {
+                1 -> first.pause()
+                2 -> retry.pause()
+            }
+            slice
+        }
+        editor.replacement = { error("Retry was also stale") }
+
+        undo.undo(editor)
+        first.whilePaused { undo.selectionChanged(9, 9, 13, 13) }
+        retry.whilePaused { undo.selectionChanged(13, 13, 13, 13) }
+        settle { !undo.busy }
+
+        assertEquals(3, selectedReads) // Two verifications and one cleanup.
+        assertEquals("Meet Benedict today", editor.text)
+        assertEquals(13 to 13, editor.selection)
+    }
+
+    @Test fun aMoveDuringTheRestoreCheckDoesNotReselectOrRepeatTheWrite() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Benedict")
+        val restored = PausedRead()
+        val writes = mutableListOf<String>()
+        editor.replacement = { writes.add(it); it }
+        editor.answer = { slice ->
+            if (slice.text == "Meet Anna today" && slice.start == 9) restored.pause()
+            slice
+        }
+
+        undo.undo(editor)
+        restored.whilePaused {
+            editor.selection = 13 to 13
+            undo.selectionChanged(9, 9, 13, 13)
+        }
+        settle { !undo.busy }
+
+        assertEquals(listOf("Anna"), writes)
+        assertEquals("Meet Anna today", editor.text)
+        assertEquals(13 to 13, editor.selection)
+        assertEquals(listOf(5 to 13), editor.selections)
+    }
+
+    @Test fun cleanupPreservesDifferentSelectedTextAtTheSameIndices() = runBlocking {
+        val editor = FakeEditor("Hi ")
+        val undo = offer(editor, "there")
+        val verification = PausedRead()
+        editor.onSelect = { old, new -> undo.selectionChanged(old.first, old.second, new.first, new.second) }
+        editor.answer = { slice ->
+            if (slice.start != slice.end) verification.pause()
+            slice
+        }
+
+        undo.undo(editor)
+        verification.whilePaused {
+            // A paste replaces the temporary highlight. The user selects the new word.
+            editor.commit("world")
+            undo.selectionChanged(3, 8, 8, 8)
+            editor.selection = 3 to 8
+            undo.selectionChanged(8, 8, 3, 8)
+        }
+        settle { !undo.busy }
+
+        assertEquals("Hi world", editor.text)
+        assertEquals(3 to 8, editor.selection)
+        assertEquals(listOf(3 to 8), editor.selections)
+    }
+
+    @Test fun changedSurroundingsAllowCleanupButPreventRestoration() = runBlocking {
+        val prefix = " ".repeat(30)
+        val editor = FakeEditor(prefix + "hi")
+        val undo = offer(editor, " there")
+        editor.onSelect = { _, new ->
+            if (new == 32 to 38) editor.text = prefix + "Hi there"
+        }
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals(prefix + "Hi there", editor.text)
+        assertEquals(38 to 38, editor.selection)
+    }
+
+    @Test fun cleanupRechecksWhenTheHighlightLandsDuringACaretRead() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        val cleanup = PausedRead()
+        editor.onSelect = { _, new ->
+            if (new == 2 to 8) {
+                // The editor has queued the highlight but has only applied a tap so far.
+                editor.selection = 1 to 1
+                undo.selectionChanged(8, 8, 1, 1)
+            }
+        }
+        editor.answer = { slice ->
+            if (slice.start == 1 && slice.end == 1) cleanup.pause()
+            slice
+        }
+
+        undo.undo(editor)
+        cleanup.whilePaused {
+            editor.selection = 2 to 8
+            undo.selectionChanged(1, 1, 2, 8)
+        }
+        settle { !undo.busy }
+
+        editor.commit("!")
+        assertEquals("Hi there!", editor.text)
+    }
+
+    private suspend fun CoroutineScope.cleanupAfterTap(editor: FakeEditor): MicUndo {
+        val undo = offer(editor, " there")
+        editor.onSelect = { _, new ->
+            // Android combines the highlight and collapse into one delayed update from 1 to 8.
+            if (new == 2 to 8) undo.selectionChanged(8, 8, 1, 1)
+        }
+        undo.undo(editor)
+        settle { !undo.busy }
+        assertEquals(listOf(2 to 8, 8 to 8), editor.selections)
+        return undo
+    }
+
+    @Test fun batchedCleanupCallbackAfterATapDoesNotCancelTheNextTake() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = cleanupAfterTap(editor)
+        undo.prepare(editor).join()
+
+        assertTrue(undo.selectionChanged(8, 8, 8, 8)) // Only the composing region changed.
+        assertTrue(undo.selectionChanged(1, 1, 8, 8))
+        assertFalse(undo.selectionChanged(1, 1, 8, 8)) // Never consume the same echo twice.
+        assertFalse(undo.selectionChanged(8, 8, 1, 1))
+    }
+
+    @Test fun cleanupCallbackBeforeTheStartingReadReturnsCannotBeTrusted() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = cleanupAfterTap(editor)
+        val start = PausedRead()
+        editor.answer = { start.pause(); it }
+        val reading = undo.prepare(editor)
+        start.whilePaused { assertFalse(undo.selectionChanged(1, 1, 8, 8)) }
+        reading.join()
+        assertFalse(undo.selectionChanged(1, 1, 8, 8))
+    }
+
+    @Test fun cleanupCallbackRequiresTheSameFieldAndConfirmedStartingCaret() = runBlocking {
+        for (scenario in listOf("moved", "unknown", "field", "cancelled", "conflict")) {
+            val editor = FakeEditor("Hi")
+            val undo = cleanupAfterTap(editor)
+            when (scenario) {
+                "moved" -> editor.selection = 1 to 1
+                "unknown" -> editor.answer = { null }
+                "field" -> undo.editorChanged()
+                "cancelled" -> { undo.prepare(editor).join(); undo.clear() }
+            }
+            undo.prepare(editor).join()
+            if (scenario == "conflict") assertFalse(undo.selectionChanged(8, 8, 1, 1))
+            assertFalse(scenario, undo.selectionChanged(1, 1, 8, 8))
+        }
+    }
+
+    @Test fun fieldChangeDuringSecondCleanupReadStopsFurtherRequests() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        val secondCleanup = PausedRead()
+        var selectedReads = 0
+        editor.answer = { slice ->
+            if (slice.start == slice.end) slice else {
+                if (++selectedReads == 3) secondCleanup.pause()
+                null
+            }
+        }
+        undo.undo(editor)
+        secondCleanup.whilePaused { undo.editorChanged() }
+        settle { !undo.busy }
+
+        assertEquals(3, selectedReads)
+        assertEquals(listOf(2 to 8), editor.selections)
+    }
+
+    @Test fun aMoveAwayDuringCleanupInvalidatesAReadShowingTheHighlight() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        val cleanup = PausedRead()
+        var selectedReads = 0
+        editor.answer = { slice ->
+            if (slice.start == slice.end) slice else if (++selectedReads == 1) null else {
+                cleanup.pause()
+                slice
+            }
+        }
+        undo.undo(editor)
+        cleanup.whilePaused {
+            editor.selection = 1 to 1
+            undo.selectionChanged(2, 8, 1, 1)
+        }
+        settle { !undo.busy }
+
+        assertEquals(listOf(2 to 8), editor.selections)
+        assertEquals(1 to 1, editor.selection)
+    }
+
+    @Test fun slowFirstCleanupExhaustsTheRetryWindow() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        var selectedReads = 0
+        editor.answer = { slice ->
+            if (slice.start == slice.end) slice else {
+                // The slow verification does not consume the separate cleanup window.
+                editor.timeMs += if (++selectedReads == 1) 2000 else 1000
+                null
+            }
+        }
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals(2, selectedReads)
+        assertEquals(listOf(2 to 8), editor.selections)
+    }
+
+    @Test fun retryStartedInsideTheWindowCanFinishLate() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        var selectedReads = 0
+        editor.answer = { slice ->
+            if (slice.start == slice.end) slice else when (++selectedReads) {
+                1 -> null
+                2 -> { editor.timeMs += 999; null }
+                else -> { editor.timeMs += 2000; slice }
+            }
+        }
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals(3, selectedReads)
+        assertEquals(listOf(2 to 8, 8 to 8), editor.selections)
+    }
+
+    /** Pause the editor worker after it captures a snapshot. Deliver callbacks on the test thread. */
+    private class PausedRead {
+        private val captured = CompletableDeferred<Unit>()
+        private val release = CountDownLatch(1)
+
+        fun pause() {
+            captured.complete(Unit)
+            check(release.await(5, TimeUnit.SECONDS))
+        }
+
+        suspend fun whilePaused(action: () -> Unit) {
+            try {
+                withTimeout(5000) { captured.await() }
+                action()
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
     /** Dictates into the editor and waits until Undo is on offer. */
     private suspend fun CoroutineScope.offer(editor: FakeEditor, text: String, offerMs: Long = 10_000): MicUndo {
-        val undo = MicUndo(this, offerMs) {}
+        val undo = MicUndo(this, offerMs, nanoTime = { TimeUnit.MILLISECONDS.toNanos(editor.timeMs) }) {}
         undo.prepare(editor).join()
         editor.commit(text)
         undo.committed(editor, text)
@@ -343,6 +663,7 @@ class MicUndoTest {
     private class FakeEditor(
         @Volatile var text: String, start: Int = text.length, end: Int = start, private val selectable: Boolean = true
     ) : UndoEditor {
+        @Volatile var timeMs = 0L
         @Volatile var selection = start to end
         @Volatile var onRead: () -> Unit = {}
         @Volatile var answer: (EditorSlice) -> EditorSlice? = { it }

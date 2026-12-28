@@ -120,9 +120,10 @@ class PushToTalkService : AccessibilityService() {
             if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
                 lastCommitId?.let { Log.d(LOG_TAG, "capture=$it editor_selection_updated") }
                 lastCommitId = null
-                if (!undo.selectionChanged(oldSelStart, oldSelEnd, newSelStart, newSelEnd) && session != null) {
-                    cancelDictation("selection_changed")
-                }
+            }
+            // Accessibility can report a selection collapse with identical old and new positions.
+            if (!undo.selectionChanged(oldSelStart, oldSelEnd, newSelStart, newSelEnd) && session != null) {
+                cancelDictation("selection_changed")
             }
         }
     }
