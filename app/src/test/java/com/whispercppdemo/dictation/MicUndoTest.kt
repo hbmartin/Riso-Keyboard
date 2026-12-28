@@ -266,6 +266,68 @@ class MicUndoTest {
         assertEquals(listOf(2 to 8), editor.selections)
     }
 
+    @Test fun highlightAppliedAfterAUserTapIsStillCollapsed() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        // The tap at offset 1 reaches the editor before the highlight, so neither update looks like Undo's.
+        editor.onSelect = { _, new ->
+            if (new == 2 to 8) {
+                undo.selectionChanged(8, 8, 1, 1)
+                undo.selectionChanged(1, 1, 2, 8)
+            }
+        }
+
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals("Hi there", editor.text)
+        assertEquals(8 to 8, editor.selection)
+    }
+
+    @Test fun dictationCaretUpdateArrivingAfterTheHighlightRequestDoesNotAbortUndo() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        var lateUpdateWasOurs: Boolean? = null
+        editor.onSelect = { old, new ->
+            if (new == 2 to 8) lateUpdateWasOurs = undo.selectionChanged(2, 2, 8, 8)
+            undo.selectionChanged(old.first, old.second, new.first, new.second)
+        }
+
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals(true, lateUpdateWasOurs)
+        assertEquals("Hi", editor.text)
+        assertEquals(2 to 2, editor.selection)
+    }
+
+    @Test fun cleanupReadsAgainAfterATimeout() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        var selectedReads = 0
+        // The verification read and the first cleanup read time out before the editor recovers.
+        editor.answer = { if (it.start != it.end && ++selectedReads <= 2) null else it }
+
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals("Hi there", editor.text)
+        assertEquals(listOf(2 to 8, 8 to 8), editor.selections)
+    }
+
+    @Test fun editorThatNeverAnswersAgainIsLeftAlone() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        var selectedReads = 0
+        editor.answer = { if (it.start != it.end) null.also { selectedReads++ } else it }
+
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals(4, selectedReads)
+        assertEquals(listOf(2 to 8), editor.selections)
+    }
+
     /** Dictates into the editor and waits until Undo is on offer. */
     private suspend fun CoroutineScope.offer(editor: FakeEditor, text: String, offerMs: Long = 10_000): MicUndo {
         val undo = MicUndo(this, offerMs) {}
