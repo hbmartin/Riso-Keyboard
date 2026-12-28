@@ -87,9 +87,7 @@ internal class FloatingMicOverlay(
         private set
     private var top = 0
     private var height = 0
-    private var origin = 0
-    // Follows an unfinished drag. Moving the window dispatches insets, which call position() mid-drag.
-    private var fraction = preferences.getFloat(FloatingMicSettings.POSITION, 0.5f)
+    private val placement = MicPlacement(preferences.getFloat(FloatingMicSettings.POSITION, 0.5f))
 
     init {
         root.setOnApplyWindowInsetsListener { _, insets ->
@@ -110,7 +108,7 @@ internal class FloatingMicOverlay(
         root.layoutDirection = if (onLeft) View.LAYOUT_DIRECTION_LTR else View.LAYOUT_DIRECTION_RTL
         val gravity = Gravity.TOP or (if (onLeft) Gravity.LEFT else Gravity.RIGHT)
         val x = dp(8) + if (onLeft) insets.left else insets.right
-        val y = top + (height * fraction).roundToInt()
+        val y = placement.y(top, height)
         if (params.gravity == gravity && params.y == y && params.x == x) return
         params.x = x
         params.gravity = gravity
@@ -118,13 +116,20 @@ internal class FloatingMicOverlay(
         if (root.isAttachedToWindow) windows.updateViewLayout(root, params)
     }
 
-    fun startDrag() { origin = params.y }
+    fun startDrag() = placement.startDrag(params.y)
+
+    fun cancelDrag() {
+        if (placement.cancelDrag()) position()
+    }
 
     fun move(delta: Float, save: Boolean) {
-        params.y = (origin + delta.roundToInt()).coerceIn(top, top + height)
-        if (height > 0) fraction = (params.y - top).toFloat() / height
-        windows.updateViewLayout(root, params)
-        if (save) preferences.edit().putFloat(FloatingMicSettings.POSITION, fraction).apply()
+        placement.move(delta)
+        position()
+        if (save) {
+            placement.drop(top, height)?.let {
+                preferences.edit().putFloat(FloatingMicSettings.POSITION, it).apply()
+            }
+        }
     }
 
     fun render(status: String, listening: Boolean, handsFree: Boolean, canUndo: Boolean, keepScreenOn: Boolean) {
