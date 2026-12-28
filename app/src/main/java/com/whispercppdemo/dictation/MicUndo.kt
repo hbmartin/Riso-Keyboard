@@ -113,10 +113,15 @@ internal class MicUndo(
         val next = Selection(start, end)
         val active = attempt
         if (active != null) {
-            if (active.echoes.accept(previous, next)) return true
-            // The dictation's own caret update can arrive after Undo was tapped.
-            if (!active.selectionRequested && next == active.initialCaret) return true
+            if (active.echoes.accept(previous, next)) {
+                active.echoed = true
+                return true
+            }
+            // The dictation's own caret update can arrive after Undo was tapped, even after the
+            // highlight was requested. Until an echo arrives the editor is still expected there.
+            if (!active.echoed && next == active.initialCaret) return true
             active.selectionMoved = true
+            active.movedTo = next
             active.cancel()
             return false
         }
@@ -173,16 +178,24 @@ internal class MicUndo(
         }
     }
 
+    /** The next key would replace a selected insertion. Leave a cursor that has moved elsewhere alone. */
     private suspend fun unselect(editor: UndoEditor, change: MicEdit, active: Attempt) {
-        if (active.selectionMoved || active.editorChanged) return
-        val now = snapshot(editor)
-        if (active.selectionMoved || active.editorChanged) return
-        // A timeout or unknown offset cannot establish where the editor's cursor is now.
-        if (now != null && now.offset >= 0 &&
-            Selection(now.offset + now.start, now.offset + now.end) == active.highlight
-        ) {
-            active.echoes.expect(Selection(change.caret, change.caret))
-            editor.select(change.caret, change.caret)
+        repeat(CLEANUP_READS) {
+            if (active.editorChanged) return
+            // A move reported before this read can predate the editor applying the highlight, so only
+            // the read can tell where the cursor is. A move reported during it makes the read stale.
+            active.movedTo = null
+            val now = snapshot(editor)
+            if (active.editorChanged) return
+            val stale = active.movedTo.let { it != null && it != active.highlight }
+            // A timeout cannot establish where the cursor is either. Ask again; never collapse blind.
+            if (now == null || stale) return@repeat
+            // Nor can an unknown offset.
+            if (now.offset >= 0 && Selection(now.offset + now.start, now.offset + now.end) == active.highlight) {
+                active.echoes.expect(active.initialCaret)
+                editor.select(change.caret, change.caret)
+            }
+            return
         }
     }
 
@@ -218,6 +231,10 @@ internal class MicUndo(
         var selectionRequested = false
         var selectionMoved = false
         var editorChanged = false
+        /** True once the editor has reported one of Undo's own selections. */
+        var echoed = false
+        /** Where the latest selection update that was not Undo's own put the cursor. */
+        var movedTo: Selection? = null
 
         fun cancel() {
             cancelled.set(true)
@@ -245,5 +262,6 @@ internal class MicUndo(
 
     companion object {
         const val UNDO_MS = 5000L
+        private const val CLEANUP_READS = 3
     }
 }
