@@ -14,6 +14,7 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
 
@@ -1027,6 +1028,66 @@ class MicUndoTest {
         undo.clear()
     }
 
+    @Test fun aCallbackCannotBeHandledBetweenTheRestoreCheckAndItsCommand() = runBlocking {
+        for (command in listOf("commit", "reselect")) {
+            val editor = FakeEditor("Meet Anna today", 5, 9)
+            val undo = offer(editor, "Benedict")
+            val handled = CountDownLatch(1)
+            var handledFirst: Boolean? = null
+            // The command is on its way. A callback handled now would come too late to stop it.
+            val whileSending = {
+                thread {
+                    if (command == "commit") undo.selectionChanged(5, 13, 2, 2) else undo.selectionChanged(9, 9, 2, 2)
+                    handled.countDown()
+                }
+                handledFirst = handled.await(200, TimeUnit.MILLISECONDS)
+            }
+            if (command == "commit") editor.replacement = { whileSending(); it }
+            else editor.beforeSelect = { if (it == 5 to 9) whileSending() }
+
+            undo.undo(editor)
+            settle { !undo.busy }
+
+            assertEquals(command, false, handledFirst)
+            assertTrue(command, handled.await(5, TimeUnit.SECONDS))
+            assertEquals(command, "Meet Anna today", editor.text)
+        }
+    }
+
+    @Test fun anUpdateAtTheSharedCaretKeepsTheEchoesOfAnEqualLengthUndo() = runBlocking {
+        // A composing update, or the late caret update of the dictation that is being undone.
+        for (previous in listOf(9 to 9, 5 to 9)) {
+            for (reselected in listOf(false, true)) {
+                val case = "$previous reselected=$reselected"
+                val editor = FakeEditor("Meet Anna today", 5, 9)
+                val undo = offer(editor, "Lucy")
+                var accepted: Boolean? = null
+                val update = { accepted = undo.selectionChanged(previous.first, previous.second, 9, 9) }
+                val restored = PausedRead()
+                var reads = 0
+                if (reselected) editor.onSelect = { _, new ->
+                    if (new == 5 to 9 && editor.text == "Meet Anna today") update()
+                } else editor.answer = { slice ->
+                    if (slice.text == "Meet Anna today" && ++reads == 1) restored.pause()
+                    slice
+                }
+                undo.undo(editor)
+                if (!reselected) restored.whilePaused { update() }
+                settle { !undo.busy }
+                assertEquals(case, true, accepted)
+                assertEquals(case, 5 to 9, editor.selection)
+
+                // Undo's own highlight, commit and reselection are all reported during the next take.
+                undo.prepare(editor).join()
+                assertTrue(case, undo.selectionChanged(9, 9, 5, 9))
+                assertTrue(case, undo.selectionChanged(5, 9, 9, 9))
+                assertTrue(case, undo.selectionChanged(9, 9, 5, 9))
+                assertTrue(case, undo.canInsert(editor))
+                undo.clear()
+            }
+        }
+    }
+
     @Test fun multiplePriorEchoesDuringPreflightRepeatTheReadUntilSettled() = runBlocking {
         val editor = FakeEditor("Meet Anna today", 5, 9)
         val undo = offer(editor, "Benedict")
@@ -1428,28 +1489,34 @@ class MicUndoTest {
         }
     }
 
-    @Test fun harmlessCallbacksDuringInsertionVerificationStopAtTheReadCap() = runBlocking {
-        val editor = FakeEditor("Hi")
-        val undo = offer(editor, " there")
-        undo.undo(editor)
-        settle { !undo.busy }
-        undo.prepare(editor).join()
-        assertTrue(undo.selectionChanged(8, 8, 2, 8))
+    @Test fun aLongBurstOfHarmlessCallbacksIsVerifiedUntilTheDeadline() = runBlocking {
+        for (settles in listOf(true, false)) {
+            val editor = FakeEditor("Hi")
+            val undo = offer(editor, " there")
+            undo.undo(editor)
+            settle { !undo.busy }
+            undo.prepare(editor).join()
+            assertTrue(undo.selectionChanged(8, 8, 2, 8))
 
-        val checks = List(12) { PausedRead() }
-        var reads = 0
-        editor.answer = { slice ->
-            checks.getOrNull(reads++)?.pause()
-            slice
-        }
-        val allowed = async { undo.canInsert(editor) }
-        for (check in checks) {
-            check.whilePaused { assertTrue(undo.selectionChanged(2, 2, 2, 2)) }
-        }
+            // Fast reads, each overtaken by a composing update. Only the clock may end the retries.
+            val checks = List(20) { PausedRead() }
+            var reads = 0
+            editor.answer = { slice ->
+                checks.getOrNull(reads++)?.pause()
+                slice
+            }
+            val allowed = async { undo.canInsert(editor) }
+            for (check in checks) {
+                check.whilePaused {
+                    editor.timeMs += if (settles) 30 else 50
+                    assertTrue(undo.selectionChanged(2, 2, 2, 2))
+                }
+            }
 
-        assertFalse(allowed.await())
-        assertEquals(12, reads)
-        undo.clear()
+            assertEquals(settles, allowed.await())
+            assertEquals(if (settles) 21 else 20, reads)
+            undo.clear()
+        }
     }
 
     @Test fun unverifiedCommitDoesNotCarryPendingCollapse() = runBlocking {

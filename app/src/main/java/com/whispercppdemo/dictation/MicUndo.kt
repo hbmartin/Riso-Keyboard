@@ -199,18 +199,16 @@ internal class MicUndo(
                 // The editor can still change locally before it applies this separate command.
                 restored = withContext(Dispatchers.IO) {
                     val revision = active.verify(editor, change.selected) ?: return@withContext false
-                    if (!isActive || !active.current(revision)) return@withContext false
-                    active.echoes.expect(active.restoredCaret)
-                    active.phase = Phase.RESTORE
-                    editor.commit(change.replaced)
+                    if (!isActive || !active.sendRestore(revision, active.restoredCaret) {
+                            editor.commit(change.replaced)
+                        }) return@withContext false
                     val afterCommit = active.verify(editor, change.restored, change.replaced.length)
                         ?: return@withContext false
                     if (!isActive || !active.current(afterCommit)) return@withContext false
-                    if (change.replaced.isNotEmpty()) {
-                        active.echoes.expect(Selection(change.from, active.restoredCaret.end))
-                        editor.select(change.from, active.restoredCaret.end)
+                    val original = Selection(change.from, active.restoredCaret.end)
+                    change.replaced.isEmpty() || active.sendRestore(afterCommit, original) {
+                        editor.select(original.start, original.end)
                     }
-                    true
                 }
             } finally {
                 try {
@@ -247,9 +245,10 @@ internal class MicUndo(
         while (true) {
             step()?.let { return it }
             // Expected echoes and composing updates overtake a read as well. Only a settled read
-            // can decide; after two immediate reads, cap both retry count and time with backoff.
+            // can decide. After two immediate reads, pause between retries until the deadline. Do not
+            // limit their number as well: fast reads would use it up long before a burst settles.
             if (++reads >= VERIFY_READS) {
-                if (reads >= MAX_VERIFY_READS || nanoTime() - started >= VERIFY_WINDOW_NS) return false
+                if (nanoTime() - started >= VERIFY_WINDOW_NS) return false
                 delay(VERIFY_RETRY_MS)
                 if (nanoTime() - started >= VERIFY_WINDOW_NS) return false
             }
@@ -330,6 +329,7 @@ internal class MicUndo(
 
         val isCancelled: Boolean get() = cancelled.get()
 
+        @Synchronized
         fun onSelection(previous: Selection, next: Selection): Boolean {
             lastReported = next
             // An earlier Undo can expect the same transition as this attempt's own command, which
@@ -394,6 +394,16 @@ internal class MicUndo(
 
         fun current(version: Int) = !cancelled.get() && revision.get() == version
 
+        /** Check and send as one step, so a move or cancellation cannot be handled in between and missed. */
+        @Synchronized
+        fun sendRestore(version: Int, echo: Selection, command: () -> Unit): Boolean {
+            if (!current(version)) return false
+            echoes.expect(echo)
+            phase = Phase.RESTORE
+            command()
+            return true
+        }
+
         /** Only our own highlight, with no intervening move, can corroborate a cleanup read. */
         fun cleanupCurrent(version: Int, highlighted: Boolean): Boolean {
             val latest = revision.get()
@@ -412,6 +422,7 @@ internal class MicUndo(
             return null
         }
 
+        @Synchronized
         fun cancel() {
             cancelled.set(true)
             job?.cancel()
@@ -429,6 +440,9 @@ internal class MicUndo(
 
         @Synchronized
         fun confirm(selection: Selection) {
+            // After an equal-length replacement the caret starts and ends at the same place. Until the
+            // highlight is reported, an update there does not show that the commit was reported either.
+            if (positions.first() == selection) return
             val index = positions.lastIndexOf(selection)
             if (index > 0) positions.subList(0, index).clear()
         }
@@ -454,7 +468,6 @@ internal class MicUndo(
     companion object {
         const val UNDO_MS = 5000L
         private const val VERIFY_READS = 2
-        private const val MAX_VERIFY_READS = 12
         private const val VERIFY_RETRY_MS = 25L
         private const val VERIFY_WINDOW_NS = 1_000_000_000L
         private const val CLEANUP_READS = 3
