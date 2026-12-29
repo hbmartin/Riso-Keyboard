@@ -887,6 +887,36 @@ class MicUndoTest {
         assertFalse(undo.visible)
     }
 
+    @Test fun aPriorReselectionDoesNotCancelAnIdenticalHighlightOfTheNewUndo() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Benedict")
+        undo.undo(editor)
+        settle { !undo.busy }
+        undo.prepare(editor).join()
+        // The old reselection is never reported, and the next word ends where "Anna" did.
+        assertTrue(undo.selectionChanged(13, 13, 9, 9))
+        assertTrue(undo.canInsert(editor))
+        editor.commit("Lucy")
+        undo.committed(editor, "Lucy")
+        settle { undo.visible }
+        assertTrue(undo.selectionChanged(9, 9, 9, 9))
+
+        var highlightAccepted: Boolean? = null
+        editor.onSelect = { old, new ->
+            // The new highlight has the coordinates of the reselection that is still expected.
+            if (new == 5 to 9 && editor.text.contains("Lucy")) {
+                highlightAccepted = undo.selectionChanged(old.first, old.second, new.first, new.second)
+            }
+        }
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals(true, highlightAccepted)
+        assertEquals("Meet Anna today", editor.text)
+        assertEquals(5 to 9, editor.selection)
+        assertFalse(undo.visible)
+    }
+
     @Test fun latePriorCollapseAtThePreflightHandoffIsReadAgain() = runBlocking {
         for (moved in listOf(false, true)) {
             val main = DispatchHook(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
@@ -1103,6 +1133,93 @@ class MicUndoTest {
                 assertTrue(undo.visible)
             }
             assertEquals(if (moved) "Hi friend" else "Hi! friend", editor.text)
+            undo.clear()
+        }
+    }
+
+    @Test fun lateSuccessfulUndoCallbacksWithoutAStartingSnapshotRequireOnlyAFreshRead() = runBlocking {
+        for (scenario in listOf("caret", "moved", "unreadable")) {
+            val editor = FakeEditor("Hi")
+            val undo = offer(editor, " there")
+            undo.undo(editor)
+            settle { !undo.busy }
+            editor.answer = { null }
+            undo.prepare(editor).join()
+            editor.answer = { it }
+            assertTrue(undo.selectionChanged(8, 8, 2, 8))
+            assertTrue(undo.selectionChanged(2, 8, 2, 2))
+            when (scenario) {
+                "moved" -> editor.selection = 1 to 1
+                "unreadable" -> editor.answer = { null }
+            }
+            var reads = 0
+            editor.onRead = { reads++ }
+            assertEquals(scenario, scenario == "caret", undo.canInsert(editor))
+            assertEquals(1, reads)
+            if (scenario == "caret") {
+                editor.commit("!")
+                undo.committed(editor, "!")
+                assertEquals("Hi!", editor.text)
+                assertEquals(1, reads) // Without a starting snapshot there is no offer to verify.
+                assertFalse(undo.visible)
+            }
+            undo.clear()
+        }
+    }
+
+    @Test fun aSelectionMadeWithoutAStartingSnapshotCannotAuthorizeAReplacement() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Lucy")
+        editor.onSelect = { old, new ->
+            // Only the highlight is reported. The collapse and reselection cancel out in one batch.
+            if (editor.text.contains("Lucy")) undo.selectionChanged(old.first, old.second, new.first, new.second)
+        }
+        undo.undo(editor)
+        settle { !undo.busy }
+        editor.onSelect = { _, _ -> }
+        assertEquals("Meet Anna today", editor.text)
+        assertEquals(5 to 9, editor.selection)
+
+        // A tap at the end of the word looks like the pending collapse.
+        editor.selection = 9 to 9
+        assertTrue(undo.selectionChanged(5, 9, 9, 9))
+        editor.answer = { null }
+        undo.prepare(editor).join()
+        editor.answer = { it }
+        // Selecting the word during the take looks like the pending reselection.
+        editor.selection = 5 to 9
+        assertTrue(undo.selectionChanged(9, 9, 5, 9))
+
+        assertFalse(undo.canInsert(editor))
+    }
+
+    @Test fun harmlessCallbacksDuringInsertionVerificationRepeatTheReadUntilTheDeadline() = runBlocking {
+        for (scenario in listOf("caret", "moved", "deadline")) {
+            val editor = FakeEditor("Hi")
+            val undo = offer(editor, " there")
+            undo.undo(editor)
+            settle { !undo.busy }
+            undo.prepare(editor).join()
+            assertTrue(undo.selectionChanged(8, 8, 2, 8))
+            val checks = List(2) { PausedRead() }
+            var reads = 0
+            editor.answer = { slice ->
+                checks.getOrNull(reads++)?.pause()
+                slice
+            }
+            val allowed = async { undo.canInsert(editor) }
+            // The remaining echo and a composing update each overtake a read.
+            checks[0].whilePaused { assertTrue(undo.selectionChanged(2, 8, 2, 2)) }
+            checks[1].whilePaused {
+                when (scenario) {
+                    "moved" -> editor.selection = 1 to 1
+                    "deadline" -> editor.timeMs += 1200
+                }
+                assertTrue(undo.selectionChanged(2, 2, 2, 2))
+            }
+
+            assertEquals(scenario, scenario == "caret", allowed.await())
+            assertEquals(scenario, if (scenario == "deadline") 2 else 3, reads)
             undo.clear()
         }
     }
