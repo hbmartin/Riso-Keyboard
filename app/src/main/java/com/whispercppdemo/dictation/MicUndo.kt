@@ -86,6 +86,7 @@ internal class MicUndo(
     private var attempt: Attempt? = null
     private var delayedEchoes: SelectionEchoes? = null
     private var awaitingCollapse: Selection? = null
+    private var collapseVerified = false
     private var recording = false
     val busy: Boolean get() = attempt != null
     var visible = false
@@ -106,14 +107,16 @@ internal class MicUndo(
         val caret = awaitingCollapse ?: return recording
         val initial = before ?: return false
         val now = snapshot(editor)
-        return recording && before === initial && caret.matches(now)
+        val verified = recording && before === initial && caret.matches(now)
+        if (verified && awaitingCollapse == caret) collapseVerified = true
+        return verified
     }
 
     fun committed(editor: UndoEditor, text: String) {
         val change = before?.afterInserting(text)
-        // canInsert verified the caret, but Android can report the collapse after the commit.
-        // Keep only the remaining highlight-to-caret transition for this offer.
-        val collapse = if (awaitingCollapse != null) delayedEchoes else null
+        // canInsert verified the selection, but Android can report remaining Undo callbacks after the commit.
+        // Keep only the remaining expected transitions for this offer.
+        val collapse = if (awaitingCollapse != null && collapseVerified) delayedEchoes else null
         clear()
         if (change == null) return
         delayedEchoes = collapse
@@ -138,19 +141,22 @@ internal class MicUndo(
         if (previous == next) return true // Ordinary composing-region update.
         val pending = delayedEchoes
         if (pending != null && pending.accept(previous, next)) {
+            val exhausted = pending.exhausted()
+            if (exhausted) delayedEchoes = null
+            if (!recording) return true
             val caret = pending.cleanupCaret
-            if (!recording || caret == null) return true
             // Only a snapshot completed before this callback can establish where the take began.
-            if (!caret.matches(before)) {
+            if (caret != null && !caret.matches(before)) {
                 delayedEchoes = null
                 return false
             }
-            if (next == caret) {
-                delayedEchoes = null
+            if (exhausted) {
                 awaitingCollapse = null
-            } else {
-                // Keep the remaining transition when Android delivers the two updates separately.
-                awaitingCollapse = caret
+                collapseVerified = false
+            } else if (caret != null || pending.target().matches(before)) {
+                // Keep the remaining transition when Android delivers the updates separately.
+                awaitingCollapse = pending.target()
+                collapseVerified = false
             }
             return true
         }
@@ -165,14 +171,17 @@ internal class MicUndo(
         if (!visible || busy) return
         expiry?.cancel()
         visible = false
-        val active = Attempt(change)
+        val active = Attempt(change, delayedEchoes)
         attempt = active
         delayedEchoes = null
         redraw()
         active.job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var restored = false
             try {
-                if (snapshot(editor, change.length) != change.expected) return@launch
+                val preflight = withContext(Dispatchers.IO) {
+                    active.verify(editor, change.expected, change.length)
+                } ?: return@launch
+                if (!active.current(preflight)) return@launch
                 active.phase = Phase.HIGHLIGHT
                 active.echoes.expect(active.highlight)
                 editor.select(change.from, change.caret)
@@ -243,6 +252,7 @@ internal class MicUndo(
     fun clear() {
         if (recording || edit != null) delayedEchoes = null
         awaitingCollapse = null
+        collapseVerified = false
         recording = false
         read?.cancel()
         expiry?.cancel()
@@ -265,7 +275,7 @@ internal class MicUndo(
 
     private enum class Phase { PREFLIGHT, HIGHLIGHT, RESTORE, CLEANUP }
 
-    private class Attempt(change: MicEdit) {
+    private class Attempt(change: MicEdit, private var priorEchoes: SelectionEchoes? = null) {
         private val cancelled = AtomicBoolean()
         private val initialCaret = Selection(change.caret, change.caret)
         val highlight = Selection(change.from, change.caret)
@@ -291,25 +301,42 @@ internal class MicUndo(
             }
             if (expected) {
                 echoed = true
+                priorEchoes = null
+                return true
+            }
+            // A late callback from an earlier Undo can still arrive before this attempt's echoes.
+            // Keep the revision change so any overlapping read must re-verify the editor state.
+            val prior = priorEchoes
+            if (!echoed && phase != Phase.CLEANUP && prior != null && prior.accept(previous, next)) {
+                if (prior.exhausted()) priorEchoes = null
                 return true
             }
             // Before select(), an equal-length replacement can report the original range.
             if (phase == Phase.PREFLIGHT && previous == highlight && next == initialCaret &&
-                initialCaret == restoredCaret) return true
+                initialCaret == restoredCaret) {
+                priorEchoes = null
+                return true
+            }
             // Accessibility may report the old end twice. Consume the commit notification
             // but keep the revision change so an overlapping restoration check must retry.
             if (phase == Phase.RESTORE && next == restoredCaret &&
                 (previous == initialCaret || previous == highlight)) {
                 echoes.confirmLast(restoredCaret)
+                priorEchoes = null
                 return true
             }
-            if (previous == next || (!echoed && previous != highlight && next == initialCaret)) return true
+            if (previous == next) return true
+            if (!echoed && previous != highlight && next == initialCaret) {
+                priorEchoes = null
+                return true
+            }
             selectionMoved = true
             cancel()
             return false
         }
 
         fun expectCollapse() {
+            priorEchoes = null
             echoes = SelectionEchoes(lastReported, cleanupCaret = initialCaret).apply {
                 expect(highlight)
                 expect(initialCaret)
@@ -364,6 +391,12 @@ internal class MicUndo(
             positions.subList(0, index).clear()
             return true
         }
+
+        @Synchronized
+        fun target(): Selection = positions.last()
+
+        @Synchronized
+        fun exhausted(): Boolean = positions.size <= 1
     }
 
     companion object {

@@ -502,8 +502,8 @@ class MicUndoTest {
         assertEquals("Hi there!", editor.text)
     }
 
-    private suspend fun CoroutineScope.cleanupAfterTap(editor: FakeEditor): MicUndo {
-        val undo = offer(editor, " there")
+    private suspend fun CoroutineScope.cleanupAfterTap(editor: FakeEditor, offerMs: Long = 10_000): MicUndo {
+        val undo = offer(editor, " there", offerMs = offerMs)
         editor.onSelect = { _, new ->
             // Only the tap is reported right away. The highlight and collapse arrive later.
             if (new == 2 to 8) undo.selectionChanged(8, 8, 1, 1)
@@ -720,9 +720,9 @@ class MicUndoTest {
     }
 
     private suspend fun CoroutineScope.commitBeforeCollapse(
-        editor: FakeEditor, verification: PausedRead? = null
+        editor: FakeEditor, verification: PausedRead? = null, offerMs: Long = 10_000
     ): MicUndo {
-        val undo = cleanupAfterTap(editor)
+        val undo = cleanupAfterTap(editor, offerMs)
         undo.prepare(editor).join()
         assertTrue(undo.selectionChanged(1, 1, 2, 8))
         assertTrue(undo.canInsert(editor))
@@ -793,6 +793,219 @@ class MicUndoTest {
         editor.selection = 8 to 8
         undo.prepare(editor).join()
         assertFalse(undo.selectionChanged(2, 8, 8, 8))
+    }
+
+    @Test fun lateCleanupCollapseDuringNewUndoPreflightRechecksAndRestores() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = commitBeforeCollapse(editor)
+        val preflight = PausedRead()
+        var preflightReads = 0
+        editor.answer = { slice ->
+            if (slice.start == 9 && slice.end == 9 && ++preflightReads == 1) preflight.pause()
+            slice
+        }
+
+        undo.undo(editor)
+        preflight.whilePaused { assertTrue(undo.selectionChanged(2, 8, 8, 8)) }
+        settle { !undo.busy }
+
+        assertEquals(2, preflightReads)
+        assertEquals("Hi there", editor.text)
+        assertEquals(8 to 8, editor.selection)
+    }
+
+    @Test fun lateCleanupCollapseDuringNewUndoHighlightRechecksAndRestores() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = commitBeforeCollapse(editor)
+        val highlight = PausedRead()
+        var highlightReads = 0
+        editor.answer = { slice ->
+            if (slice.start == 8 && slice.end == 9 && ++highlightReads == 1) highlight.pause()
+            slice
+        }
+
+        undo.undo(editor)
+        highlight.whilePaused { assertTrue(undo.selectionChanged(2, 8, 8, 8)) }
+        settle { !undo.busy }
+
+        assertEquals(2, highlightReads)
+        assertEquals("Hi there", editor.text)
+        assertEquals(8 to 8, editor.selection)
+    }
+
+    @Test fun realMoveDisguisedAsLateCollapseDuringNewUndoPreflightAbortsWithoutSelecting() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = commitBeforeCollapse(editor)
+        val preflight = PausedRead()
+        val priorSelections = editor.selections.toList()
+        var preflightReads = 0
+        editor.answer = { slice ->
+            if (slice.start == 9 && slice.end == 9 && ++preflightReads == 1) preflight.pause()
+            slice
+        }
+
+        undo.undo(editor)
+        preflight.whilePaused {
+            editor.selection = 8 to 8
+            assertTrue(undo.selectionChanged(2, 8, 8, 8))
+        }
+        settle { !undo.busy }
+
+        assertEquals("Hi there!", editor.text)
+        assertEquals(8 to 8, editor.selection)
+        assertEquals(priorSelections, editor.selections)
+    }
+
+    @Test fun lateCollapseDuringNewUndoIsConsumedOnlyOnce() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = commitBeforeCollapse(editor)
+        val preflight = PausedRead()
+        val priorSelections = editor.selections.toList()
+        editor.answer = { slice ->
+            if (slice.start == 9 && slice.end == 9) preflight.pause()
+            slice
+        }
+
+        undo.undo(editor)
+        preflight.whilePaused {
+            assertTrue(undo.selectionChanged(2, 8, 8, 8))
+            assertFalse(undo.selectionChanged(2, 8, 8, 8))
+        }
+        settle { !undo.busy }
+
+        assertEquals("Hi there!", editor.text)
+        assertEquals(9 to 9, editor.selection)
+        assertEquals(priorSelections, editor.selections)
+    }
+
+    @Test fun lateSuccessfulUndoCollapsePreservesNewOfferAndRestores() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = offer(editor, " there")
+        undo.undo(editor)
+        settle { !undo.busy }
+        assertEquals("Hi", editor.text)
+        assertEquals(2 to 2, editor.selection)
+
+        undo.prepare(editor).join()
+        assertTrue(undo.selectionChanged(8, 8, 2, 8))
+        var checkReads = 0
+        editor.onRead = { checkReads++ }
+        assertTrue(undo.canInsert(editor))
+        assertEquals(1, checkReads)
+        editor.onRead = {}
+
+        editor.commit("!")
+        undo.committed(editor, "!")
+        settle { undo.visible }
+
+        assertTrue(undo.selectionChanged(2, 8, 2, 2))
+        assertTrue(undo.visible)
+        undo.selectionChanged(2, 2, 3, 3)
+        assertTrue(undo.visible)
+
+        undo.undo(editor)
+        settle { !undo.busy }
+        assertEquals("Hi", editor.text)
+        assertEquals(2 to 2, editor.selection)
+    }
+
+    @Test fun lateSuccessfulReplacementUndoCallbacksPreserveNewOffer() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Benedict")
+        undo.undo(editor)
+        settle { !undo.busy }
+        assertEquals("Meet Anna today", editor.text)
+        assertEquals(5 to 9, editor.selection)
+
+        undo.prepare(editor).join()
+        assertTrue(undo.selectionChanged(13, 13, 5, 13))
+        assertTrue(undo.canInsert(editor))
+
+        editor.commit("Clara")
+        undo.committed(editor, "Clara")
+        settle { undo.visible }
+
+        assertTrue(undo.selectionChanged(5, 13, 9, 9))
+        assertTrue(undo.visible)
+        assertTrue(undo.selectionChanged(9, 9, 5, 9))
+        assertTrue(undo.visible)
+        undo.selectionChanged(5, 9, 10, 10)
+        assertTrue(undo.visible)
+
+        // Expectation is exhausted once consumed; a repeat dismisses Undo.
+        undo.selectionChanged(9, 9, 5, 9)
+        assertFalse(undo.visible)
+    }
+
+    @Test fun unverifiedCommitDoesNotCarryPendingCollapse() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = cleanupAfterTap(editor)
+        undo.prepare(editor).join()
+        assertTrue(undo.selectionChanged(1, 1, 2, 8))
+        editor.commit("!")
+        undo.committed(editor, "!")
+        settle { undo.visible }
+
+        undo.selectionChanged(2, 8, 8, 8)
+        assertFalse(undo.visible)
+    }
+
+    @Test fun expiredFailedOrBlankOfferDropsUnreportedCollapse() = runBlocking {
+        // Expiry clears the pending collapse before another recording.
+        run {
+            val editor = FakeEditor("Hi")
+            val undo = commitBeforeCollapse(editor, offerMs = 150)
+            settle { !undo.visible }
+            assertFalse(undo.selectionChanged(2, 8, 8, 8))
+            editor.selection = 8 to 8
+            undo.prepare(editor).join()
+            assertFalse(undo.selectionChanged(2, 8, 8, 8))
+        }
+        // Failed post-commit verification clears the pending collapse.
+        run {
+            val editor = FakeEditor("Hi")
+            val undo = cleanupAfterTap(editor)
+            undo.prepare(editor).join()
+            assertTrue(undo.selectionChanged(1, 1, 2, 8))
+            assertTrue(undo.canInsert(editor))
+            editor.commit("!")
+            val failed = CompletableDeferred<Unit>()
+            editor.answer = { failed.complete(Unit); null }
+            undo.committed(editor, "!")
+            withTimeout(5000) { failed.await() }
+            delay(50)
+            assertFalse(undo.selectionChanged(2, 8, 8, 8))
+            editor.answer = { it }
+            editor.selection = 8 to 8
+            undo.prepare(editor).join()
+            assertFalse(undo.selectionChanged(2, 8, 8, 8))
+        }
+        // A blank commit (no Undo offer created) drops the pending collapse.
+        run {
+            val editor = FakeEditor("Hi")
+            val undo = cleanupAfterTap(editor)
+            undo.prepare(editor).join()
+            assertTrue(undo.selectionChanged(1, 1, 2, 8))
+            assertTrue(undo.canInsert(editor))
+            undo.committed(editor, " ")
+            assertFalse(undo.selectionChanged(2, 8, 8, 8))
+            undo.prepare(editor).join()
+            assertFalse(undo.selectionChanged(2, 8, 8, 8))
+        }
+    }
+
+    @Test fun duplicateOldEndCollapsePreservesNewOffer() = runBlocking {
+        val editor = FakeEditor("Hi")
+        val undo = commitBeforeCollapse(editor)
+        assertTrue(undo.selectionChanged(8, 8, 8, 8))
+        assertTrue(undo.visible)
+        undo.selectionChanged(8, 8, 9, 9)
+        assertTrue(undo.visible)
+
+        undo.undo(editor)
+        settle { !undo.busy }
+        assertEquals("Hi there", editor.text)
+        assertEquals(8 to 8, editor.selection)
     }
 
     @Test fun fieldChangeInvalidatesAPendingInsertionCheck() = runBlocking {
