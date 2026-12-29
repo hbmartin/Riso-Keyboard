@@ -110,8 +110,10 @@ internal class MicUndo(
         val startRead = read ?: return false
         if (before == null) startRead.join()
         if (read !== startRead) return false
-        // An unanswered starting read leaves no Undo offer to protect. The fresh read then decides alone.
         val start = before
+        // An unanswered starting read leaves no Undo offer, and the fresh read then decides alone. It
+        // cannot tell an expected range from one selected during the take, so only a caret may pass.
+        if (start == null && selection.start != selection.end) return false
         if (start != null && !selection.matches(start)) return false
         val started = nanoTime()
         var reads = 0

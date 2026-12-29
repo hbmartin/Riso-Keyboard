@@ -1167,6 +1167,32 @@ class MicUndoTest {
         }
     }
 
+    @Test fun aSelectionMadeWithoutAStartingSnapshotCannotAuthorizeAReplacement() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Lucy")
+        editor.onSelect = { old, new ->
+            // Only the highlight is reported. The collapse and reselection cancel out in one batch.
+            if (editor.text.contains("Lucy")) undo.selectionChanged(old.first, old.second, new.first, new.second)
+        }
+        undo.undo(editor)
+        settle { !undo.busy }
+        editor.onSelect = { _, _ -> }
+        assertEquals("Meet Anna today", editor.text)
+        assertEquals(5 to 9, editor.selection)
+
+        // A tap at the end of the word looks like the pending collapse.
+        editor.selection = 9 to 9
+        assertTrue(undo.selectionChanged(5, 9, 9, 9))
+        editor.answer = { null }
+        undo.prepare(editor).join()
+        editor.answer = { it }
+        // Selecting the word during the take looks like the pending reselection.
+        editor.selection = 5 to 9
+        assertTrue(undo.selectionChanged(9, 9, 5, 9))
+
+        assertFalse(undo.canInsert(editor))
+    }
+
     @Test fun harmlessCallbacksDuringInsertionVerificationRepeatTheReadUntilTheDeadline() = runBlocking {
         for (scenario in listOf("caret", "moved", "deadline")) {
             val editor = FakeEditor("Hi")
