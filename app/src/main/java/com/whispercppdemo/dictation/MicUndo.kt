@@ -85,8 +85,9 @@ internal class MicUndo(
     private var edit: MicEdit? = null
     private var attempt: Attempt? = null
     private var delayedEchoes: SelectionEchoes? = null
-    private var awaitingCollapse: Selection? = null
-    private var collapseVerified = false
+    private var selectionToVerify: Selection? = null
+    private var recordingRevision = 0
+    private var verifiedRevision: Int? = null
     private var recording = false
     val busy: Boolean get() = attempt != null
     var visible = false
@@ -104,22 +105,32 @@ internal class MicUndo(
 
     /** A real selection can look like a delayed highlight until the collapse arrives. */
     suspend fun canInsert(editor: UndoEditor): Boolean {
-        val caret = awaitingCollapse ?: return recording
-        val initial = before ?: return false
-        val now = snapshot(editor)
-        val verified = recording && before === initial && caret.matches(now)
-        if (verified && awaitingCollapse == caret) collapseVerified = true
-        return verified
+        val selection = selectionToVerify ?: return recording
+        verifiedRevision = null
+        val startRead = read ?: return false
+        if (before == null) startRead.join()
+        if (read !== startRead || !selection.matches(before)) return false
+        repeat(VERIFY_READS) {
+            val revision = recordingRevision
+            val now = snapshot(editor)
+            if (!recording || read !== startRead) return false
+            if (recordingRevision == revision) {
+                if (!selection.matches(now)) return false
+                verifiedRevision = revision
+                return true
+            }
+        }
+        return false
     }
 
     fun committed(editor: UndoEditor, text: String) {
         val change = before?.afterInserting(text)
         // canInsert verified the selection, but Android can report remaining Undo callbacks after the commit.
         // Keep only the remaining expected transitions for this offer.
-        val collapse = if (awaitingCollapse != null && collapseVerified) delayedEchoes else null
+        val remaining = if (verifiedRevision == recordingRevision) delayedEchoes else null
         clear()
         if (change == null) return
-        delayedEchoes = collapse
+        delayedEchoes = remaining
         edit = change
         expiry = scope.launch {
             delay(offerMs)
@@ -138,28 +149,24 @@ internal class MicUndo(
         val previous = Selection(oldStart, oldEnd)
         val next = Selection(start, end)
         attempt?.let { return it.onSelection(previous, next) }
-        if (previous == next) return true // Ordinary composing-region update.
+        // Accessibility can report a real move with identical old and new coordinates.
+        if (recording) recordingRevision++
         val pending = delayedEchoes
-        if (pending != null && pending.accept(previous, next)) {
-            val exhausted = pending.exhausted()
-            if (exhausted) delayedEchoes = null
+        if (pending != null && pending.accept(previous, next, allowOldEnd = true)) {
+            if (pending.exhausted()) delayedEchoes = null
             if (!recording) return true
-            val caret = pending.cleanupCaret
-            // Only a snapshot completed before this callback can establish where the take began.
-            if (caret != null && !caret.matches(before)) {
+            val target = pending.target()
+            // Aborted Undo cleanup requires an already confirmed starting caret. For a
+            // successful Undo, canInsert can wait for the starting read and verify it later.
+            if ((pending.cleanupCaret != null || before != null) && !target.matches(before)) {
                 delayedEchoes = null
                 return false
             }
-            if (exhausted) {
-                awaitingCollapse = null
-                collapseVerified = false
-            } else if (caret != null || pending.target().matches(before)) {
-                // Keep the remaining transition when Android delivers the updates separately.
-                awaitingCollapse = pending.target()
-                collapseVerified = false
-            }
+            // A consumed echo can still have been a real move. Keep verification required.
+            selectionToVerify = target
             return true
         }
+        if (previous == next) return true
         delayedEchoes = null
         val change = edit
         if (change != null && next != Selection(change.caret, change.caret)) clear()
@@ -178,10 +185,7 @@ internal class MicUndo(
         active.job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var restored = false
             try {
-                val preflight = withContext(Dispatchers.IO) {
-                    active.verify(editor, change.expected, change.length)
-                } ?: return@launch
-                if (!active.current(preflight)) return@launch
+                if (!verifyPreflight(editor, change, active)) return@launch
                 active.phase = Phase.HIGHLIGHT
                 active.echoes.expect(active.highlight)
                 editor.select(change.from, change.caret)
@@ -211,13 +215,24 @@ internal class MicUndo(
                     val sentSelection = restored || active.echoes.cleanupCaret != null
                     attempt = null
                     clear()
-                    if (sentSelection && !active.selectionMoved && !active.editorChanged) {
+                    if (sentSelection && !active.selectionMoved && !active.editorChanged &&
+                        !active.echoes.exhausted()) {
                         delayedEchoes = active.echoes
                     }
                     redraw()
                 }
             }
         }
+    }
+
+    private suspend fun verifyPreflight(editor: UndoEditor, change: MicEdit, active: Attempt): Boolean {
+        repeat(VERIFY_READS) {
+            val revision = active.revision.get()
+            val now = snapshot(editor, change.length)
+            // Check after returning to Main, where selection callbacks can overtake the read.
+            if (active.current(revision)) return now == change.expected
+        }
+        return false
     }
 
     /** The next key would replace a selected insertion. Leave a cursor that has moved elsewhere alone. */
@@ -251,8 +266,8 @@ internal class MicUndo(
 
     fun clear() {
         if (recording || edit != null) delayedEchoes = null
-        awaitingCollapse = null
-        collapseVerified = false
+        selectionToVerify = null
+        verifiedRevision = null
         recording = false
         read?.cancel()
         expiry?.cancel()
@@ -294,7 +309,16 @@ internal class MicUndo(
 
         fun onSelection(previous: Selection, next: Selection): Boolean {
             lastReported = next
-            val expected = echoes.accept(previous, next)
+            val prior = priorEchoes
+            if (phase != Phase.CLEANUP && prior != null && prior.accept(previous, next, allowOldEnd = true)) {
+                revision.incrementAndGet()
+                if (prior.exhausted()) priorEchoes = null
+                if (phase == Phase.PREFLIGHT) return true
+                // The queued highlight can hide a real move that looks like this callback.
+                return moved()
+            }
+            if (phase == Phase.PREFLIGHT && previous == initialCaret && next == initialCaret) return true
+            val expected = echoes.accept(previous, next, allowOldEnd = echoes.cleanupCaret != null)
             if (!expected || phase == Phase.CLEANUP) {
                 val version = revision.incrementAndGet()
                 if (expected && next == highlight) highlightRevision = version
@@ -302,13 +326,6 @@ internal class MicUndo(
             if (expected) {
                 echoed = true
                 priorEchoes = null
-                return true
-            }
-            // A late callback from an earlier Undo can still arrive before this attempt's echoes.
-            // Keep the revision change so any overlapping read must re-verify the editor state.
-            val prior = priorEchoes
-            if (!echoed && phase != Phase.CLEANUP && prior != null && prior.accept(previous, next)) {
-                if (prior.exhausted()) priorEchoes = null
                 return true
             }
             // Before select(), an equal-length replacement can report the original range.
@@ -330,6 +347,10 @@ internal class MicUndo(
                 priorEchoes = null
                 return true
             }
+            return moved()
+        }
+
+        private fun moved(): Boolean {
             selectionMoved = true
             cancel()
             return false
@@ -354,7 +375,7 @@ internal class MicUndo(
 
         /** Retry a stale read once. The replacement itself must only be sent once. */
         fun verify(editor: UndoEditor, expected: EditorSlice, extra: Int = 0): Int? {
-            repeat(2) {
+            repeat(VERIFY_READS) {
                 if (cancelled.get()) return null
                 val version = revision.get()
                 val selected = editor.read(EditorSlice.CONTEXT + extra, EditorSlice.CONTEXT)
@@ -385,9 +406,12 @@ internal class MicUndo(
         }
 
         @Synchronized
-        fun accept(previous: Selection, next: Selection): Boolean {
-            val index = positions.indexOf(next)
-            if (index < 1 || positions.first() != previous) return false
+        fun accept(previous: Selection, next: Selection, allowOldEnd: Boolean = false): Boolean {
+            val first = positions.first()
+            if (first == previous && previous == next) return false
+            if (first != previous && (!allowOldEnd || previous != Selection(first.end, first.end))) return false
+            // The same range can occur again after a collapse and reselection.
+            val index = (1 until positions.size).firstOrNull { positions[it] == next } ?: return false
             positions.subList(0, index).clear()
             return true
         }
@@ -401,6 +425,7 @@ internal class MicUndo(
 
     companion object {
         const val UNDO_MS = 5000L
+        private const val VERIFY_READS = 2
         private const val CLEANUP_READS = 3
         private const val CLEANUP_WINDOW_NS = 1_000_000_000L
     }
