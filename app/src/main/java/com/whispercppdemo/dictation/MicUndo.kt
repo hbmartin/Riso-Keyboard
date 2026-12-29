@@ -115,20 +115,15 @@ internal class MicUndo(
         // cannot tell an expected range from one selected during the take, so only a caret may pass.
         if (start == null && selection.start != selection.end) return false
         if (start != null && !selection.matches(start)) return false
-        val started = nanoTime()
-        var reads = 0
-        while (true) {
+        return retryVerify {
+            if (!recording || read !== startRead) return@retryVerify false
             val revision = recordingRevision
             val now = snapshot(editor)
-            if (!recording || read !== startRead) return false
-            if (recordingRevision == revision) {
-                if (!selection.matches(now)) return false
-                verifiedRevision = revision
-                return true
-            }
-            // Expected echoes and composing updates overtake a read as well. Only a settled read can
-            // decide, so the deadline limits retries and not the number of harmless callbacks.
-            if (++reads >= VERIFY_READS && nanoTime() - started >= VERIFY_WINDOW_NS) return false
+            if (!recording || read !== startRead) return@retryVerify false
+            if (recordingRevision != revision) return@retryVerify null
+            if (!selection.matches(now)) return@retryVerify false
+            verifiedRevision = revision
+            true
         }
     }
 
@@ -166,8 +161,10 @@ internal class MicUndo(
             if (!recording) return true
             val target = pending.target()
             // Aborted Undo cleanup requires an already confirmed starting caret. For a
-            // successful Undo, canInsert can wait for the starting read and verify it later.
-            if ((pending.cleanupCaret != null || before != null) && !target.matches(before)) {
+            // successful Undo, canInsert can wait for an in-flight starting read; if that read
+            // already finished without a snapshot, only a caret can still pass.
+            val missingRangeStart = before == null && read?.isActive != true && target.start != target.end
+            if (missingRangeStart || ((pending.cleanupCaret != null || before != null) && !target.matches(before))) {
                 delayedEchoes = null
                 return false
             }
@@ -202,9 +199,9 @@ internal class MicUndo(
                 // The editor can still change locally before it applies this separate command.
                 restored = withContext(Dispatchers.IO) {
                     val revision = active.verify(editor, change.selected) ?: return@withContext false
+                    if (!isActive || !active.current(revision)) return@withContext false
                     active.echoes.expect(active.restoredCaret)
                     active.phase = Phase.RESTORE
-                    if (!isActive || !active.current(revision)) return@withContext false
                     editor.commit(change.replaced)
                     val afterCommit = active.verify(editor, change.restored, change.replaced.length)
                         ?: return@withContext false
@@ -234,14 +231,29 @@ internal class MicUndo(
         }
     }
 
-    private suspend fun verifyPreflight(editor: UndoEditor, change: MicEdit, active: Attempt): Boolean {
-        repeat(VERIFY_READS) {
+    private suspend fun verifyPreflight(editor: UndoEditor, change: MicEdit, active: Attempt): Boolean =
+        retryVerify {
+            if (active.isCancelled) return@retryVerify false
             val revision = active.revision.get()
             val now = snapshot(editor, change.length)
+            if (active.isCancelled) return@retryVerify false
             // Check after returning to Main, where selection callbacks can overtake the read.
-            if (active.current(revision)) return now == change.expected
+            if (active.current(revision)) now == change.expected else null
         }
-        return false
+
+    private suspend inline fun retryVerify(step: () -> Boolean?): Boolean {
+        val started = nanoTime()
+        var reads = 0
+        while (true) {
+            step()?.let { return it }
+            // Expected echoes and composing updates overtake a read as well. Only a settled read
+            // can decide; after two immediate reads, cap both retry count and time with backoff.
+            if (++reads >= VERIFY_READS) {
+                if (reads >= MAX_VERIFY_READS || nanoTime() - started >= VERIFY_WINDOW_NS) return false
+                delay(VERIFY_RETRY_MS)
+                if (nanoTime() - started >= VERIFY_WINDOW_NS) return false
+            }
+        }
     }
 
     /** The next key would replace a selected insertion. Leave a cursor that has moved elsewhere alone. */
@@ -316,13 +328,17 @@ internal class MicUndo(
         var editorChanged = false
         private var echoed = false
 
+        val isCancelled: Boolean get() = cancelled.get()
+
         fun onSelection(previous: Selection, next: Selection): Boolean {
             lastReported = next
             // An earlier Undo can expect the same transition as this attempt's own command, which
             // then explains the callback. The reads before each write still verify the editor.
             val expected = echoes.accept(previous, next, allowOldEnd = echoes.cleanupCaret != null)
+            val restoreCommit = phase == Phase.RESTORE && next == restoredCaret &&
+                (previous == initialCaret || previous == highlight)
             val prior = priorEchoes
-            if (!expected && phase != Phase.CLEANUP && prior != null &&
+            if (!expected && !restoreCommit && phase != Phase.CLEANUP && prior != null &&
                 prior.accept(previous, next, allowOldEnd = true)) {
                 revision.incrementAndGet()
                 if (prior.exhausted()) priorEchoes = null
@@ -348,9 +364,8 @@ internal class MicUndo(
             }
             // Accessibility may report the old end twice. Consume the commit notification
             // but keep the revision change so an overlapping restoration check must retry.
-            if (phase == Phase.RESTORE && next == restoredCaret &&
-                (previous == initialCaret || previous == highlight)) {
-                echoes.confirmLast(restoredCaret)
+            if (restoreCommit) {
+                echoes.confirm(restoredCaret)
                 priorEchoes = null
                 return true
             }
@@ -413,8 +428,9 @@ internal class MicUndo(
         }
 
         @Synchronized
-        fun confirmLast(selection: Selection) {
-            if (positions.last() == selection) positions.subList(0, positions.lastIndex).clear()
+        fun confirm(selection: Selection) {
+            val index = positions.lastIndexOf(selection)
+            if (index > 0) positions.subList(0, index).clear()
         }
 
         @Synchronized
@@ -438,6 +454,8 @@ internal class MicUndo(
     companion object {
         const val UNDO_MS = 5000L
         private const val VERIFY_READS = 2
+        private const val MAX_VERIFY_READS = 12
+        private const val VERIFY_RETRY_MS = 25L
         private const val VERIFY_WINDOW_NS = 1_000_000_000L
         private const val CLEANUP_READS = 3
         private const val CLEANUP_WINDOW_NS = 1_000_000_000L
