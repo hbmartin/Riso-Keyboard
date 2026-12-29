@@ -109,8 +109,13 @@ internal class MicUndo(
         verifiedRevision = null
         val startRead = read ?: return false
         if (before == null) startRead.join()
-        if (read !== startRead || !selection.matches(before)) return false
-        repeat(VERIFY_READS) {
+        if (read !== startRead) return false
+        // An unanswered starting read leaves no Undo offer to protect. The fresh read then decides alone.
+        val start = before
+        if (start != null && !selection.matches(start)) return false
+        val started = nanoTime()
+        var reads = 0
+        while (true) {
             val revision = recordingRevision
             val now = snapshot(editor)
             if (!recording || read !== startRead) return false
@@ -119,8 +124,10 @@ internal class MicUndo(
                 verifiedRevision = revision
                 return true
             }
+            // Expected echoes and composing updates overtake a read as well. Only a settled read can
+            // decide, so the deadline limits retries and not the number of harmless callbacks.
+            if (++reads >= VERIFY_READS && nanoTime() - started >= VERIFY_WINDOW_NS) return false
         }
-        return false
     }
 
     fun committed(editor: UndoEditor, text: String) {
@@ -309,8 +316,12 @@ internal class MicUndo(
 
         fun onSelection(previous: Selection, next: Selection): Boolean {
             lastReported = next
+            // An earlier Undo can expect the same transition as this attempt's own command, which
+            // then explains the callback. The reads before each write still verify the editor.
+            val expected = echoes.accept(previous, next, allowOldEnd = echoes.cleanupCaret != null)
             val prior = priorEchoes
-            if (phase != Phase.CLEANUP && prior != null && prior.accept(previous, next, allowOldEnd = true)) {
+            if (!expected && phase != Phase.CLEANUP && prior != null &&
+                prior.accept(previous, next, allowOldEnd = true)) {
                 revision.incrementAndGet()
                 if (prior.exhausted()) priorEchoes = null
                 if (phase == Phase.PREFLIGHT) return true
@@ -318,7 +329,6 @@ internal class MicUndo(
                 return moved()
             }
             if (phase == Phase.PREFLIGHT && previous == initialCaret && next == initialCaret) return true
-            val expected = echoes.accept(previous, next, allowOldEnd = echoes.cleanupCaret != null)
             if (!expected || phase == Phase.CLEANUP) {
                 val version = revision.incrementAndGet()
                 if (expected && next == highlight) highlightRevision = version
@@ -426,6 +436,7 @@ internal class MicUndo(
     companion object {
         const val UNDO_MS = 5000L
         private const val VERIFY_READS = 2
+        private const val VERIFY_WINDOW_NS = 1_000_000_000L
         private const val CLEANUP_READS = 3
         private const val CLEANUP_WINDOW_NS = 1_000_000_000L
     }
