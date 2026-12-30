@@ -14,7 +14,6 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.concurrent.thread
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
 
@@ -1030,27 +1029,46 @@ class MicUndoTest {
 
     @Test fun aCallbackCannotBeHandledBetweenTheRestoreCheckAndItsCommand() = runBlocking {
         for (command in listOf("commit", "reselect")) {
-            val editor = FakeEditor("Meet Anna today", 5, 9)
-            val undo = offer(editor, "Benedict")
-            val handled = CountDownLatch(1)
-            var handledFirst: Boolean? = null
-            // The command is on its way. A callback handled now would come too late to stop it.
-            val whileSending = {
-                thread {
-                    if (command == "commit") undo.selectionChanged(5, 13, 2, 2) else undo.selectionChanged(9, 9, 2, 2)
-                    handled.countDown()
+            for (event in listOf("move", "cancel")) {
+                val case = "$command:$event"
+                val editor = FakeEditor("Meet Anna today", 5, 9)
+                val undo = offer(editor, "Benedict")
+                val sending = CompletableDeferred<Unit>()
+                val attempting = CountDownLatch(1)
+                val handled = CountDownLatch(1)
+                val handledFirst = AtomicReference<Boolean?>(null)
+                // The command is on its way. A callback or cancellation handled now would come too late to stop it.
+                val whileSending = {
+                    sending.complete(Unit)
+                    check(attempting.await(5, TimeUnit.SECONDS))
+                    handledFirst.set(handled.await(100, TimeUnit.MILLISECONDS))
                 }
-                handledFirst = handled.await(200, TimeUnit.MILLISECONDS)
+                if (command == "commit") editor.replacement = { whileSending(); it }
+                else editor.beforeSelect = { if (it == 5 to 9) whileSending() }
+
+                undo.undo(editor)
+                withTimeout(5000) { sending.await() }
+                // Deliver on the main test thread so undo's finally block cannot race with MicUndo state.
+                attempting.countDown()
+                if (event == "move") {
+                    if (command == "commit") undo.selectionChanged(5, 13, 2, 2)
+                    else undo.selectionChanged(9, 9, 2, 2)
+                } else {
+                    undo.clear()
+                }
+                handled.countDown()
+                settle { !undo.busy }
+
+                assertEquals(case, false, handledFirst.get())
+                assertEquals(case, "Meet Anna today", editor.text)
+                if (command == "reselect") assertEquals(case, 5 to 9, editor.selection)
+                if (event == "move") {
+                    // The move ran before finally on the main thread, so delayed echoes were dropped.
+                    undo.prepare(editor).join()
+                    assertFalse(case, undo.selectionChanged(13, 13, 5, 13))
+                    undo.clear()
+                }
             }
-            if (command == "commit") editor.replacement = { whileSending(); it }
-            else editor.beforeSelect = { if (it == 5 to 9) whileSending() }
-
-            undo.undo(editor)
-            settle { !undo.busy }
-
-            assertEquals(command, false, handledFirst)
-            assertTrue(command, handled.await(5, TimeUnit.SECONDS))
-            assertEquals(command, "Meet Anna today", editor.text)
         }
     }
 
@@ -1086,6 +1104,62 @@ class MicUndoTest {
                 undo.clear()
             }
         }
+    }
+
+    @Test fun harmlessPostCommitCallbacksSkippingReselectionKeepRestoreEchoes() = runBlocking {
+        data class Case(val name: String, val initial: String, val from: Int, val end: Int, val word: String)
+        val longPrefix = "012345678901234567890123456789" // Longer than EditorSlice.CONTEXT (24) to test shifted slices.
+        val cases = listOf(
+            Case("equalLength", "Meet Anna today", 5, 9, "Lucy"),
+            Case("differentLengthShiftedWindow", "${longPrefix}Anna today", longPrefix.length, longPrefix.length + 4, "Benedict"),
+            Case("plainInsertion", "Hi", 2, 2, " there")
+        )
+        for (case in cases) {
+            val editor = FakeEditor(case.initial, case.from, case.end)
+            val undo = offer(editor, case.word)
+            val initialCaret = case.from + case.word.length
+            val restoredCaret = case.end
+            val checks = List(2) { PausedRead() }
+            var restoredReads = 0
+            editor.answer = { slice ->
+                if (editor.text == case.initial && slice.offset + slice.start == restoredCaret && slice.start == slice.end) {
+                    checks.getOrNull(restoredReads++)?.pause()
+                }
+                slice
+            }
+
+            undo.undo(editor)
+            for (check in checks) {
+                check.whilePaused { assertTrue(case.name, undo.selectionChanged(restoredCaret, restoredCaret, restoredCaret, restoredCaret)) }
+            }
+            settle { !undo.busy }
+
+            assertEquals(case.name, case.initial, editor.text)
+            assertEquals(case.name, restoredCaret to restoredCaret, editor.selection)
+
+            // Cleanup confirmed the restored text at the caret, so unreported highlight and commit echoes survive.
+            undo.prepare(editor).join()
+            assertTrue(case.name, undo.selectionChanged(initialCaret, initialCaret, case.from, initialCaret))
+            assertTrue(case.name, undo.selectionChanged(case.from, initialCaret, restoredCaret, restoredCaret))
+            assertTrue(case.name, undo.canInsert(editor))
+            undo.clear()
+        }
+    }
+
+    @Test fun filteredRestoreCommitAtSameCaretDoesNotKeepRestoreEchoes() = runBlocking {
+        val editor = FakeEditor("Meet Anna today", 5, 9)
+        val undo = offer(editor, "Benedict")
+        editor.replacement = { "XXXX" } // Same length and caret as "Anna", different text.
+
+        undo.undo(editor)
+        settle { !undo.busy }
+
+        assertEquals("Meet XXXX today", editor.text)
+        assertEquals(9 to 9, editor.selection)
+
+        undo.prepare(editor).join()
+        assertFalse(undo.selectionChanged(13, 13, 5, 13))
+        undo.clear()
     }
 
     @Test fun multiplePriorEchoesDuringPreflightRepeatTheReadUntilSettled() = runBlocking {
