@@ -273,7 +273,6 @@ internal class MicUndo(
      * Returns true if a restore commit is confirmed settled at the restored caret with no highlight left.
      */
     private suspend fun unselect(editor: UndoEditor, change: MicEdit, active: Attempt): Boolean {
-        val wasRestore = active.phase == Phase.RESTORE
         active.phase = Phase.CLEANUP
         val started = nanoTime()
         repeat(CLEANUP_READS) { index ->
@@ -287,7 +286,7 @@ internal class MicUndo(
             val highlighted = change.stillHighlighted(now)
             if (!active.cleanupCurrent(revision, highlighted)) return@repeat
             if (!highlighted) {
-                return wasRestore && active.echoes.target() == active.restoredCaret && change.stillRestored(now)
+                return active.restoreSent && active.echoes.target() == active.restoredCaret && change.stillRestored(now)
             }
             // A tap may have preceded the highlight. Android may combine that highlight and
             // this collapse into a single update from the last reported position.
@@ -328,7 +327,7 @@ internal class MicUndo(
                 slice.start == start - slice.offset && slice.end == end - slice.offset
     }
 
-    private enum class Phase { PREFLIGHT, HIGHLIGHT, RESTORE, CLEANUP }
+    private enum class Phase { PREFLIGHT, HIGHLIGHT, CLEANUP }
 
     private class Attempt(change: MicEdit, private var priorEchoes: SelectionEchoes? = null) {
         private val cancelled = AtomicBoolean()
@@ -341,6 +340,9 @@ internal class MicUndo(
         val revision = AtomicInteger()
         private var highlightRevision = -1
         @Volatile var phase = Phase.PREFLIGHT
+        /** Stays set during cleanup, where Android can still report the restore commit. */
+        var restoreSent = false
+            private set
         var job: Job? = null
         var selectionMoved = false
             private set
@@ -355,7 +357,7 @@ internal class MicUndo(
             // An earlier Undo can expect the same transition as this attempt's own command, which
             // then explains the callback. The reads before each write still verify the editor.
             val expected = echoes.accept(previous, next, allowOldEnd = echoes.cleanupCaret != null)
-            val restoreCommit = phase == Phase.RESTORE && next == restoredCaret &&
+            val restoreCommit = restoreSent && next == restoredCaret &&
                 (previous == initialCaret || previous == highlight)
             val prior = priorEchoes
             if (!expected && !restoreCommit && phase != Phase.CLEANUP && prior != null &&
@@ -410,6 +412,7 @@ internal class MicUndo(
                 expect(initialCaret)
             }
             selectionMoved = false
+            restoreSent = false
         }
 
         fun current(version: Int) = !cancelled.get() && revision.get() == version
@@ -419,7 +422,7 @@ internal class MicUndo(
         fun sendRestore(version: Int, echo: Selection, command: () -> Unit): Boolean {
             if (!current(version)) return false
             echoes.expect(echo)
-            phase = Phase.RESTORE
+            restoreSent = true
             command()
             return true
         }

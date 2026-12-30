@@ -1146,6 +1146,53 @@ class MicUndoTest {
         }
     }
 
+    @Test fun aRestoreCommitReportedDuringCleanupLeavesNoEchoForTheNextTake() = runBlocking {
+        data class Case(val initial: String, val from: Int, val end: Int, val word: String)
+        val cases = listOf(
+            Case("Meet Anna today", 5, 9, "Lucy"),     // Equal-length, the commit repeats the restored caret.
+            Case("Meet Anna today", 5, 9, "Benedict"), // Different length, the caret moves.
+            Case("Hi", 2, 2, " there")                 // Plain insertion.
+        )
+        for (case in cases) {
+            for (oldEndTwice in listOf(true, false)) {
+                val name = "$case:$oldEndTwice"
+                val editor = FakeEditor(case.initial, case.from, case.end)
+                val undo = offer(editor, case.word)
+                val oldEnd = case.from + case.word.length
+                val restored = case.end
+                // Two restoration checks, then the cleanup read.
+                val checks = List(3) { PausedRead() }
+                var restoredReads = 0
+                editor.answer = { slice ->
+                    if (editor.text == case.initial && slice.start == slice.end) checks.getOrNull(restoredReads++)?.pause()
+                    slice
+                }
+
+                undo.undo(editor)
+                for (check in checks.take(2)) {
+                    check.whilePaused { assertTrue(name, undo.selectionChanged(restored, restored, restored, restored)) }
+                }
+                checks[2].whilePaused {
+                    assertTrue(name, undo.selectionChanged(oldEnd, oldEnd, case.from, oldEnd))
+                    val oldStart = if (oldEndTwice) oldEnd else case.from
+                    assertTrue(name, undo.selectionChanged(oldStart, oldEnd, restored, restored))
+                }
+                settle { !undo.busy }
+
+                assertEquals(name, 4, restoredReads) // The callbacks overtook the first cleanup read.
+                assertEquals(name, case.initial, editor.text)
+                assertEquals(name, restored to restored, editor.selection)
+
+                // Everything was reported. A harmless update must not make the next take depend on another read.
+                undo.prepare(editor).join()
+                editor.answer = { null }
+                assertTrue(name, undo.selectionChanged(restored, restored, restored, restored))
+                assertTrue(name, undo.canInsert(editor))
+                undo.clear()
+            }
+        }
+    }
+
     @Test fun filteredRestoreCommitAtSameCaretDoesNotKeepRestoreEchoes() = runBlocking {
         val editor = FakeEditor("Meet Anna today", 5, 9)
         val undo = offer(editor, "Benedict")
@@ -1198,12 +1245,19 @@ class MicUndoTest {
             val undo = CoroutineScope(coroutineContext + main).commitBeforeCollapse(editor)
             val priorSelections = editor.selections.toList()
             var accepted: Boolean? = null
-            main.beforeNextDispatch.set {
-                if (moved) editor.selection = 8 to 8
-                accepted = undo.selectionChanged(8, 8, 8, 8)
-            }
+            val preflight = PausedRead()
+            var reads = 0
+            editor.answer = { if (++reads == 1) preflight.pause(); it }
 
             undo.undo(editor)
+            // A fast read can finish without a handoff. Hold it until Undo waits for it, so that its
+            // result is the next dispatch.
+            preflight.whilePaused {
+                main.beforeNextDispatch.set {
+                    if (moved) editor.selection = 8 to 8
+                    accepted = undo.selectionChanged(8, 8, 8, 8)
+                }
+            }
             settle { !undo.busy }
 
             assertEquals(true, accepted)
