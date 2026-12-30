@@ -1245,12 +1245,19 @@ class MicUndoTest {
             val undo = CoroutineScope(coroutineContext + main).commitBeforeCollapse(editor)
             val priorSelections = editor.selections.toList()
             var accepted: Boolean? = null
-            main.beforeNextDispatch.set {
-                if (moved) editor.selection = 8 to 8
-                accepted = undo.selectionChanged(8, 8, 8, 8)
-            }
+            val preflight = PausedRead()
+            var reads = 0
+            editor.answer = { if (++reads == 1) preflight.pause(); it }
 
             undo.undo(editor)
+            // A fast read can finish without a handoff. Hold it until Undo waits for it, so that its
+            // result is the next dispatch.
+            preflight.whilePaused {
+                main.beforeNextDispatch.set {
+                    if (moved) editor.selection = 8 to 8
+                    accepted = undo.selectionChanged(8, 8, 8, 8)
+                }
+            }
             settle { !undo.busy }
 
             assertEquals(true, accepted)
