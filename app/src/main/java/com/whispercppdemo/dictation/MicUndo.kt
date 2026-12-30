@@ -47,14 +47,25 @@ internal data class MicEdit(val expected: EditorSlice, val from: Int, val replac
         now.offset >= 0 && now.start >= 0 && now.end <= now.text.length &&
             now.start == from - now.offset && now.end == caret - now.offset &&
             now.text.regionMatches(now.start, selected.text, selected.start, length)
+
+    // Cleanup reads a smaller window than restore verification, so compare its slice within restored.
+    fun stillRestored(now: EditorSlice): Boolean {
+        val restoredCaret = from + replaced.length
+        val shift = now.offset - restored.offset
+        return now.offset >= 0 && now.start >= 0 && now.end <= now.text.length &&
+            now.start == restoredCaret - now.offset && now.end == now.start &&
+            shift in 0..restored.text.length && now.text.length == restored.text.length - shift &&
+            restored.text.regionMatches(shift, now.text, 0, now.text.length)
+    }
 }
 
 /** Undo's editor calls. A read and a subsequent edit are separate editor operations. */
 internal interface UndoEditor {
     /** Blocks. Null when the editor declines or takes too long. */
     fun read(before: Int, after: Int): EditorSlice?
+    /** Must not wait on the main thread; may run under the attempt lock shared with callbacks. */
     fun select(start: Int, end: Int)
-    /** Ends any composing text first, then replaces the selection. */
+    /** Ends any composing text first, then replaces the selection. Must not wait on the main thread. */
     fun commit(text: String)
 }
 
@@ -190,6 +201,7 @@ internal class MicUndo(
         redraw()
         active.job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var restored = false
+            var commitConfirmed = false
             try {
                 if (!verifyPreflight(editor, change, active)) return@launch
                 active.phase = Phase.HIGHLIGHT
@@ -204,19 +216,20 @@ internal class MicUndo(
                         }) return@withContext false
                     val afterCommit = active.verify(editor, change.restored, change.replaced.length)
                         ?: return@withContext false
-                    if (!isActive || !active.current(afterCommit)) return@withContext false
+                    if (!isActive) return@withContext false
+                    if (change.replaced.isEmpty()) return@withContext active.current(afterCommit)
                     val original = Selection(change.from, active.restoredCaret.end)
-                    change.replaced.isEmpty() || active.sendRestore(afterCommit, original) {
+                    active.sendRestore(afterCommit, original) {
                         editor.select(original.start, original.end)
                     }
                 }
             } finally {
                 try {
                     if (active.phase != Phase.PREFLIGHT && !restored) withContext(NonCancellable) {
-                        unselect(editor, change, active)
+                        commitConfirmed = unselect(editor, change, active)
                     }
                 } finally {
-                    val sentSelection = restored || active.echoes.cleanupCaret != null
+                    val sentSelection = restored || commitConfirmed || active.echoes.cleanupCaret != null
                     attempt = null
                     clear()
                     if (sentSelection && !active.selectionMoved && !active.editorChanged &&
@@ -255,27 +268,34 @@ internal class MicUndo(
         }
     }
 
-    /** The next key would replace a selected insertion. Leave a cursor that has moved elsewhere alone. */
-    private suspend fun unselect(editor: UndoEditor, change: MicEdit, active: Attempt) {
+    /**
+     * The next key would replace a selected insertion. Leave a cursor that has moved elsewhere alone.
+     * Returns true if a restore commit is confirmed settled at the restored caret with no highlight left.
+     */
+    private suspend fun unselect(editor: UndoEditor, change: MicEdit, active: Attempt): Boolean {
+        val wasRestore = active.phase == Phase.RESTORE
         active.phase = Phase.CLEANUP
         val started = nanoTime()
         repeat(CLEANUP_READS) { index ->
-            if (active.editorChanged) return
+            if (active.editorChanged) return false
             // The deadline limits retries. An already running editor call can still finish.
-            if (index > 0 && nanoTime() - started >= CLEANUP_WINDOW_NS) return
+            if (index > 0 && nanoTime() - started >= CLEANUP_WINDOW_NS) return false
             val revision = active.revision.get()
             val now = snapshot(editor)
-            if (active.editorChanged) return
+            if (active.editorChanged) return false
             if (now == null) return@repeat
             val highlighted = change.stillHighlighted(now)
             if (!active.cleanupCurrent(revision, highlighted)) return@repeat
-            if (!highlighted) return
+            if (!highlighted) {
+                return wasRestore && active.echoes.target() == active.restoredCaret && change.stillRestored(now)
+            }
             // A tap may have preceded the highlight. Android may combine that highlight and
             // this collapse into a single update from the last reported position.
             active.expectCollapse()
             editor.select(change.caret, change.caret)
-            return
+            return false
         }
+        return false
     }
 
     fun editorChanged() {
@@ -442,6 +462,8 @@ internal class MicUndo(
         fun confirm(selection: Selection) {
             // After an equal-length replacement the caret starts and ends at the same place. Until the
             // highlight is reported, an update there does not show that the commit was reported either.
+            // If Android did coalesce highlight and commit, leaving this suffix only keeps extra echoes
+            // that preflight and canInsert still verify against fresh reads.
             if (positions.first() == selection) return
             val index = positions.lastIndexOf(selection)
             if (index > 0) positions.subList(0, index).clear()
